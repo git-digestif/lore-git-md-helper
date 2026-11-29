@@ -174,6 +174,8 @@ start_in_tmux () {
 # Register a Windows scheduled task that runs this script with
 # --start-in-tmux every hour, also after the computer was asleep.
 # CHERE_INVOKING keeps the login shell in the task's working directory.
+# A task starts with the environment of the user, not that of this shell, so
+# the HOME of this shell, if it has one, is passed on.
 register_task () {
 	case "$(uname -s)" in
 	MINGW* | MSYS* | CYGWIN*) ;;
@@ -184,6 +186,7 @@ register_task () {
 	bash_exe=$(cygpath -w /usr/bin/bash.exe)
 	win_dir=$(cygpath -w "$work_dir")
 	args="CHERE_INVOKING=1 \"$bash_exe\" -l \"$script\" --start-in-tmux"
+	test -z "${HOME-}" || args="HOME=\"$HOME\" $args"
 
 	ps=$(cat <<-\EOF
 		$ErrorActionPreference = 'Stop'

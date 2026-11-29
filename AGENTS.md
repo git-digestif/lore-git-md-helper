@@ -176,9 +176,11 @@ reported and the next one still follows.
   directory, and the endpoint can come from `~/.lore-git-md-endpoint`.
 - `--register-task` (Git for Windows shells only) registers the
   scheduled task `lore-git-md-daily-digest`, which runs the script with
-  `--start-in-tmux` every hour.  In Windows PowerShell, it is removed
-  with `Unregister-ScheduledTask -TaskName lore-git-md-daily-digest
-  -Confirm:$false`.
+  `--start-in-tmux` every hour.  A task starts with the environment of
+  the user, not that of the registering shell, so the command passes on
+  the `HOME` of that shell, if it has one.  In Windows PowerShell, the
+  task is removed with `Unregister-ScheduledTask -TaskName
+  lore-git-md-daily-digest -Confirm:$false`.
 
 Prompt files in `prompts/` define the AI agent behavior:
 - `git-digest-email.md`: per-email summarization with taxonomy
