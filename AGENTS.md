@@ -145,9 +145,11 @@ together (which delivers what an interrupted cycle left behind), runs
 `digestive`, and pushes them together again.  It needs `git` and `curl`
 (plus `tar` on Linux or `unzip` on Windows), runs on Linux x86-64 and on
 Windows x86-64 and ARM64, and expects `AZURE_OPENAI_ENDPOINT` in the
-environment and a completed `az login`: the Azure access tokens come
-from the Azure CLI.  It is meant to be run occasionally, for example on
-Windows in a Git for Windows shell inside tmux.
+environment or, if that is unset or empty, the endpoint on the first
+line of `~/.lore-git-md-endpoint`, and a completed `az login`: the
+Azure access tokens come from the Azure CLI.  It is meant to be run
+occasionally, for example on Windows in a Git for Windows shell inside
+tmux.
 
 The two refs go out together because `update-lore-git-md` refuses to run
 unless the newest `Source-Commit` trailer reachable from `main` equals
@@ -168,10 +170,10 @@ reported and the next one still follows.
   called like `cycle || ...`.
 - `--start-in-tmux` runs the script in a new, detached window named
   `daily-digest` of the tmux session, unless such a window with a live
-  pane exists, and fails if there is no tmux session.  Variables set in
-  the environment of the tmux server reach the window, so
-  `AZURE_OPENAI_ENDPOINT` belongs there; the script passes on its own
-  work directory.
+  pane exists, and fails if there is no tmux session.  The window gets
+  the environment of the tmux server, not that of the shell that started
+  it (except for `PATH`), so the script passes on its own work
+  directory, and the endpoint can come from `~/.lore-git-md-endpoint`.
 - `--register-task` (Git for Windows shells only) registers the
   scheduled task `lore-git-md-daily-digest`, which runs the script with
   `--start-in-tmux` every hour.  In Windows PowerShell, it is removed

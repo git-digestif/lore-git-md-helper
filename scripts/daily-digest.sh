@@ -17,9 +17,10 @@
 # It holds the bare repositories lore-git.git, a mirror of
 # https://lore.kernel.org/git/1, and lore-git-md.git, the corpus, which are
 # cloned if missing, and helper/, the executables of the latest release of
-# lore-git-md-helper.  AZURE_OPENAI_ENDPOINT must be set, and `az login` must
-# have been run: the Azure access tokens come from the Azure CLI, not from an
-# API key.
+# lore-git-md-helper.  The endpoint of Azure OpenAI must be in
+# AZURE_OPENAI_ENDPOINT or, if that is unset or empty, on the first line of
+# ~/.lore-git-md-endpoint, and `az login` must have been run: the Azure access
+# tokens come from the Azure CLI, not from an API key.
 
 set -eu
 
@@ -45,6 +46,23 @@ die () {
 
 target_git () {
 	git --git-dir="$target_repo" "$@"
+}
+
+# Unless AZURE_OPENAI_ENDPOINT is non-empty, take it from the first line of
+# ~/.lore-git-md-endpoint: a scheduled task or a tmux window does not get the
+# variables of the shell that started it.  A file written on Windows may start
+# with a UTF-8 byte order mark and end in CR LF, or in no line ending at all.
+read_endpoint () {
+	test -z "${AZURE_OPENAI_ENDPOINT-}" || return 0
+	endpoint_file=$HOME/.lore-git-md-endpoint
+	test -f "$endpoint_file" || return 0
+	AZURE_OPENAI_ENDPOINT=
+	read -r AZURE_OPENAI_ENDPOINT <"$endpoint_file" || :
+	AZURE_OPENAI_ENDPOINT=${AZURE_OPENAI_ENDPOINT#$'\xef\xbb\xbf'}
+	AZURE_OPENAI_ENDPOINT=${AZURE_OPENAI_ENDPOINT%$'\r'}
+	test -n "$AZURE_OPENAI_ENDPOINT" ||
+		die "No endpoint on the first line of $endpoint_file"
+	export AZURE_OPENAI_ENDPOINT
 }
 
 # Clone the repositories that do not exist yet.  The archive comes with all
@@ -186,6 +204,7 @@ register_task () {
 }
 
 cycle () {
+	read_endpoint
 	clone_repos
 	install_helper
 	fetch_repos
