@@ -172,7 +172,8 @@ start_in_tmux () {
 }
 
 # Register a Windows scheduled task that runs this script with
-# --start-in-tmux every hour, also after the computer was asleep.
+# --start-in-tmux a minute from now and every hour after that, also after the
+# computer was asleep.
 # CHERE_INVOKING keeps the login shell in the task's working directory.
 # A task starts with the environment of the user, not that of this shell, so
 # the HOME and MSYSTEM of this shell, if it has them, are passed on.  Without
@@ -195,7 +196,8 @@ register_task () {
 		$ErrorActionPreference = 'Stop'
 		$action = New-ScheduledTaskAction -Execute $env:TASK_EXE `
 		    -Argument $env:TASK_ARGS -WorkingDirectory $env:TASK_DIR
-		$trigger = New-ScheduledTaskTrigger -Once -At (Get-Date) `
+		$trigger = New-ScheduledTaskTrigger -Once `
+		    -At (Get-Date).AddMinutes(1) `
 		    -RepetitionInterval (New-TimeSpan -Hours 1)
 		$settings = New-ScheduledTaskSettingsSet -StartWhenAvailable `
 		    -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries

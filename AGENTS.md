@@ -176,7 +176,8 @@ reported and the next one still follows.
   directory, and the endpoint can come from `~/.lore-git-md-endpoint`.
 - `--register-task` (Git for Windows shells only) registers the
   scheduled task `lore-git-md-daily-digest`, which runs the script with
-  `--start-in-tmux` every hour.  A task starts with the environment of
+  `--start-in-tmux` every hour, the first time a minute after the
+  registration.  A task starts with the environment of
   the user, not that of the registering shell, so the command passes on
   the `HOME` and `MSYSTEM` of that shell, if it has them.  Without
   `MSYSTEM`, the login shell picks the MSYS flavor, whose Git may not
