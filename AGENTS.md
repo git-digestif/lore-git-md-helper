@@ -178,8 +178,10 @@ reported and the next one still follows.
   scheduled task `lore-git-md-daily-digest`, which runs the script with
   `--start-in-tmux` every hour.  A task starts with the environment of
   the user, not that of the registering shell, so the command passes on
-  the `HOME` of that shell, if it has one.  In Windows PowerShell, the
-  task is removed with `Unregister-ScheduledTask -TaskName
+  the `HOME` and `MSYSTEM` of that shell, if it has them.  Without
+  `MSYSTEM`, the login shell picks the MSYS flavor, whose Git may not
+  find the credential helper.  In Windows PowerShell, the task is
+  removed with `Unregister-ScheduledTask -TaskName
   lore-git-md-daily-digest -Confirm:$false`.
 
 Prompt files in `prompts/` define the AI agent behavior:

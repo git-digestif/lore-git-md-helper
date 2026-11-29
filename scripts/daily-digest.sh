@@ -175,7 +175,9 @@ start_in_tmux () {
 # --start-in-tmux every hour, also after the computer was asleep.
 # CHERE_INVOKING keeps the login shell in the task's working directory.
 # A task starts with the environment of the user, not that of this shell, so
-# the HOME of this shell, if it has one, is passed on.
+# the HOME and MSYSTEM of this shell, if it has them, are passed on.  Without
+# MSYSTEM, the login shell picks the MSYS flavor, whose Git may not find the
+# credential helper that the other flavors have.
 register_task () {
 	case "$(uname -s)" in
 	MINGW* | MSYS* | CYGWIN*) ;;
@@ -187,6 +189,7 @@ register_task () {
 	win_dir=$(cygpath -w "$work_dir")
 	args="CHERE_INVOKING=1 \"$bash_exe\" -l \"$script\" --start-in-tmux"
 	test -z "${HOME-}" || args="HOME=\"$HOME\" $args"
+	test -z "${MSYSTEM-}" || args="MSYSTEM=\"$MSYSTEM\" $args"
 
 	ps=$(cat <<-\EOF
 		$ErrorActionPreference = 'Stop'
