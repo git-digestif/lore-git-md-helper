@@ -17,9 +17,10 @@
 # It holds the bare repositories lore-git.git, a mirror of
 # https://lore.kernel.org/git/1, and lore-git-md.git, the corpus, which are
 # cloned if missing, and helper/, the executables of the latest release of
-# lore-git-md-helper.  AZURE_OPENAI_ENDPOINT must be set, and `az login` must
-# have been run: the Azure access tokens come from the Azure CLI, not from an
-# API key.
+# lore-git-md-helper.  The endpoint of Azure OpenAI must be in
+# AZURE_OPENAI_ENDPOINT or, if that is unset or empty, on the first line of
+# ~/.lore-git-md-endpoint, and `az login` must have been run: the Azure access
+# tokens come from the Azure CLI, not from an API key.
 
 set -eu
 
@@ -45,6 +46,23 @@ die () {
 
 target_git () {
 	git --git-dir="$target_repo" "$@"
+}
+
+# Unless AZURE_OPENAI_ENDPOINT is non-empty, take it from the first line of
+# ~/.lore-git-md-endpoint: a scheduled task or a tmux window does not get the
+# variables of the shell that started it.  A file written on Windows may start
+# with a UTF-8 byte order mark and end in CR LF, or in no line ending at all.
+read_endpoint () {
+	test -z "${AZURE_OPENAI_ENDPOINT-}" || return 0
+	endpoint_file=$HOME/.lore-git-md-endpoint
+	test -f "$endpoint_file" || return 0
+	AZURE_OPENAI_ENDPOINT=
+	read -r AZURE_OPENAI_ENDPOINT <"$endpoint_file" || :
+	AZURE_OPENAI_ENDPOINT=${AZURE_OPENAI_ENDPOINT#$'\xef\xbb\xbf'}
+	AZURE_OPENAI_ENDPOINT=${AZURE_OPENAI_ENDPOINT%$'\r'}
+	test -n "$AZURE_OPENAI_ENDPOINT" ||
+		die "No endpoint on the first line of $endpoint_file"
+	export AZURE_OPENAI_ENDPOINT
 }
 
 # Clone the repositories that do not exist yet.  The archive comes with all
@@ -154,8 +172,13 @@ start_in_tmux () {
 }
 
 # Register a Windows scheduled task that runs this script with
-# --start-in-tmux every hour, also after the computer was asleep.
+# --start-in-tmux a minute from now and every hour after that, also after the
+# computer was asleep.
 # CHERE_INVOKING keeps the login shell in the task's working directory.
+# A task starts with the environment of the user, not that of this shell, so
+# the HOME and MSYSTEM of this shell, if it has them, are passed on.  Without
+# MSYSTEM, the login shell picks the MSYS flavor, whose Git may not find the
+# credential helper that the other flavors have.
 register_task () {
 	case "$(uname -s)" in
 	MINGW* | MSYS* | CYGWIN*) ;;
@@ -166,12 +189,15 @@ register_task () {
 	bash_exe=$(cygpath -w /usr/bin/bash.exe)
 	win_dir=$(cygpath -w "$work_dir")
 	args="CHERE_INVOKING=1 \"$bash_exe\" -l \"$script\" --start-in-tmux"
+	test -z "${HOME-}" || args="HOME=\"$HOME\" $args"
+	test -z "${MSYSTEM-}" || args="MSYSTEM=\"$MSYSTEM\" $args"
 
 	ps=$(cat <<-\EOF
 		$ErrorActionPreference = 'Stop'
 		$action = New-ScheduledTaskAction -Execute $env:TASK_EXE `
 		    -Argument $env:TASK_ARGS -WorkingDirectory $env:TASK_DIR
-		$trigger = New-ScheduledTaskTrigger -Once -At (Get-Date) `
+		$trigger = New-ScheduledTaskTrigger -Once `
+		    -At (Get-Date).AddMinutes(1) `
 		    -RepetitionInterval (New-TimeSpan -Hours 1)
 		$settings = New-ScheduledTaskSettingsSet -StartWhenAvailable `
 		    -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
@@ -186,6 +212,7 @@ register_task () {
 }
 
 cycle () {
+	read_endpoint
 	clone_repos
 	install_helper
 	fetch_repos
