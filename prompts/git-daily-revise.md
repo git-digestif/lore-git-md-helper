@@ -26,7 +26,7 @@ Return only this JSON object, with exactly these two string fields:
 
 {"title": "Short topic title", "body": "Corrected prose"}
 
-For a long-thread or notable item, use one or two short paragraphs in
+For a notable item, use one or two short paragraphs in
 body. For a brief item, use one compact sentence that stands on its own.
 For T00 (the overview), summarize only the supplied checked items and set
 title to "". Do not include Markdown headings, list prefixes, topic IDs, a
