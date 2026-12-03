@@ -27,15 +27,6 @@ impl Granularity {
             Granularity::Monthly => "monthly",
         }
     }
-
-    /// The most threads that the leading `## Long threads` section of a
-    /// digest may have; the prompt states the same numbers.
-    fn long_thread_limit(self) -> usize {
-        match self {
-            Granularity::Weekly => 8,
-            Granularity::Monthly => 10,
-        }
-    }
 }
 
 /// A single daily digest to include in the periodic rollup.
@@ -112,26 +103,10 @@ fn is_long_threads_heading(heading: &str) -> bool {
         .eq_ignore_ascii_case("long threads")
 }
 
-/// The number of subsections of the leading `## Long threads` section.
-fn long_thread_count(digest: &str) -> usize {
-    let mut lines = digest.lines().skip_while(|line| {
-        !line
-            .strip_prefix("## ")
-            .is_some_and(is_long_threads_heading)
-    });
-    lines.next();
-    lines
-        .take_while(|line| !line.starts_with("## "))
-        .filter(|line| line.starts_with("### "))
-        .count()
-}
-
 /// What is wrong with the way a periodic digest treats long threads.
 /// Their lines are code's figures, so the editor may only copy them from
-/// a sub-period digest.  A digest leads with its long threads when the
-/// sub-period digests mark any, has no such section otherwise, and
-/// gives at most `limit` threads a subsection.
-fn long_thread_issues(digest: &str, digests: &[SubDigest], limit: usize) -> Vec<String> {
+/// a sub-period digest, and no section gathers the long threads.
+fn long_thread_issues(digest: &str, digests: &[SubDigest]) -> Vec<String> {
     let known = known_long_thread_keys(digests);
     let mut issues: Vec<_> = long_thread_lines(digest)
         .filter(|line| !known.contains(long_thread_key(line)))
@@ -142,29 +117,16 @@ fn long_thread_issues(digest: &str, digests: &[SubDigest], limit: usize) -> Vec<
             )
         })
         .collect();
-    let mut headings = digest.lines().filter_map(|line| line.strip_prefix("## "));
-    let leads = headings.clone().next().is_some_and(is_long_threads_heading);
-    let has_section = headings.any(is_long_threads_heading);
-    if !known.is_empty() && !leads {
+    if digest
+        .lines()
+        .filter_map(|line| line.strip_prefix("## "))
+        .any(is_long_threads_heading)
+    {
         issues.push(
-            "sub-period digests mark long threads, so the digest must open \
-             with a `## Long threads` section"
+            "there is no `## Long threads` section; put the line of a long \
+             thread under its own item instead"
                 .to_string(),
         );
-    }
-    if known.is_empty() && has_section {
-        issues.push(
-            "no sub-period digest marks a long thread, so leave out the \
-             `## Long threads` section"
-                .to_string(),
-        );
-    }
-    let threads = long_thread_count(digest);
-    if threads > limit {
-        issues.push(format!(
-            "the `## Long threads` section has {threads} subsections; keep \
-             the {limit} threads with the most replies and leave out the others"
-        ));
     }
     issues
 }
@@ -199,7 +161,6 @@ async fn generate_mode(
     clean: fn(&str) -> String,
 ) -> Result<String> {
     let label = granularity.label();
-    let limit = granularity.long_thread_limit();
     let prompt = format!("Mode: {mode}\n\n{user_msg}");
     let chat = |prompt: String| async move {
         let draft = backend
@@ -209,7 +170,7 @@ async fn generate_mode(
         anyhow::Ok(clean(&draft))
     };
     let draft = chat(prompt.clone()).await?;
-    let issues = long_thread_issues(&draft, digests, limit);
+    let issues = long_thread_issues(&draft, digests);
     if issues.is_empty() {
         return Ok(draft);
     }
@@ -223,7 +184,7 @@ async fn generate_mode(
          Write the whole digest again and fix every point."
     ))
     .await?;
-    let issues = long_thread_issues(&draft, digests, limit);
+    let issues = long_thread_issues(&draft, digests);
     if issues.is_empty() {
         return Ok(draft);
     }
@@ -344,66 +305,43 @@ mod tests {
     fn a_day_with_a_long_thread() -> Vec<SubDigest> {
         vec![SubDigest {
             label: "2025/01/06".into(),
-            content: "## Long threads\n\n### fetch: shallow remotes\n\n\
+            content: "## Notable threads\n\n### fetch: shallow remotes\n\n\
                       *Long thread: 31 replies so far from 4 participants \
                       over 32 days; 1 message that day.*\n\nPosted v10.\n"
                 .into(),
         }]
     }
 
-    fn a_period_that_leads_with_it() -> String {
+    fn a_period_with_the_line_on_its_item() -> String {
         format!(
-            "## Long threads\n\n### fetch: shallow remotes\n\n{LONG_THREAD_LINE}\n\n\
-             Posted v10.\n\n## The period in brief\n\nText.\n"
+            "## The period in brief\n\nText.\n\n## Key developments\n\n\
+             ### fetch: shallow remotes\n\n{LONG_THREAD_LINE}\n\nPosted v10.\n"
         )
     }
 
     #[test]
-    fn test_long_thread_lines_are_copied_and_lead_the_digest() {
+    fn test_long_thread_lines_are_copied() {
         let digests = a_day_with_a_long_thread();
-        let limit = Granularity::Weekly.long_thread_limit();
-        let led = a_period_that_leads_with_it();
-        assert!(long_thread_issues(&led, &digests, limit).is_empty());
+        let digest = a_period_with_the_line_on_its_item();
+        assert!(long_thread_issues(&digest, &digests).is_empty());
 
         // A figure the editor changed or wrote itself.
-        let changed = led.replace("31 replies", "33 replies");
-        let issues = long_thread_issues(&changed, &digests, limit);
+        let changed = digest.replace("31 replies", "33 replies");
+        let issues = long_thread_issues(&changed, &digests);
         assert_eq!(issues.len(), 1);
         assert!(issues[0].contains("33 replies"));
-
-        // The section has to come first.
-        let late =
-            format!("## The period in brief\n\nText.\n\n## Long threads\n\n{LONG_THREAD_LINE}\n");
-        let issues = long_thread_issues(&late, &digests, limit);
-        assert!(issues.iter().any(|issue| issue.contains("must open")));
-
-        // Without a marked thread there is no such section.
-        let quiet = vec![SubDigest {
-            label: "2025/01/06".into(),
-            content: "A quiet day.".into(),
-        }];
-        assert!(long_thread_issues("## The period in brief\n\nText.\n", &quiet, limit).is_empty());
-        let issues = long_thread_issues(&led, &quiet, limit);
-        assert!(issues.iter().any(|issue| issue.contains("leave out")));
     }
 
-    /// Only the subsections of the leading section count, not the items
-    /// of the sections after it.
     #[test]
-    fn test_the_long_threads_section_has_at_most_as_many_threads_as_the_limit() {
+    fn test_long_threads_have_no_section_of_their_own() {
         let digests = a_day_with_a_long_thread();
-        let subsections: String = (0..3)
-            .map(|n| format!("### thread {n}\n\n{LONG_THREAD_LINE}\n\nText.\n\n"))
-            .collect();
-        let digest = format!(
-            "## Long threads\n\n{subsections}## Key developments\n\n### item one\n\nText.\n\n\
-             ### item two\n\nText.\n"
+        let gathered = format!(
+            "## Long threads\n\n### fetch: shallow remotes\n\n{LONG_THREAD_LINE}\n\n\
+             Posted v10.\n\n## The period in brief\n\nText.\n"
         );
-        assert!(long_thread_issues(&digest, &digests, 3).is_empty());
-        let issues = long_thread_issues(&digest, &digests, 2);
+        let issues = long_thread_issues(&gathered, &digests);
         assert_eq!(issues.len(), 1);
-        assert!(issues[0].contains("has 3 subsections"));
-        assert!(issues[0].contains("keep the 2 threads"));
+        assert!(issues[0].contains("no `## Long threads` section"));
     }
 
     #[tokio::test]
@@ -411,7 +349,7 @@ mod tests {
         use wiremock::matchers::method;
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
-        let copied = a_period_that_leads_with_it();
+        let copied = a_period_with_the_line_on_its_item();
         let invented = copied.replace("31 replies", "99 replies");
         let (copied_reply, invented_reply) = (copied.clone(), invented.clone());
         let server = MockServer::start().await;

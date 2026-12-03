@@ -23,33 +23,17 @@ You will receive:
   is to synthesize them, not to re-filter raw data.
 - The **granularity**: "weekly" or "monthly".
 
-Daily digests list the threads that drew the most replies under
-`## Long threads`. A line such as `*Long thread: 77 replies so far from 6
-participants over 56 days; 8 messages that day.*` stands directly under
-the heading of every thread that is long, wherever it appears.
+Daily digests mark a long thread -- one with many replies or many messages
+that day -- with a line such as `*Long thread: 77 replies so far from 6
+participants over 56 days; 8 messages that day.*`, directly under the
+heading of its item or at the end of its in-brief bullet. Older daily
+digests also gather such threads under a `## Long threads` heading.
 
 ## Structure
 
-Write the digest as free-flowing prose, divided into natural sections with
-Markdown headings. The sections are:
-
-**Long threads.** Only when a sub-period digest has a long-thread line;
-otherwise leave this section out. Open the digest with a `## Long
-threads` section, ahead of the period in brief. Write one `###`
-subsection for each of the threads that any sub-period digest marks as
-long, at most eight for a weekly digest and ten for a monthly digest;
-when there are more, keep the threads with the most replies and treat
-the others like any other topic. Merge the days on which a thread
-appears (the same work, usually under the same or a similar heading),
-the thread with the most replies first.
-Directly under each heading, copy the long-thread line of the sub-period
-digest in which that thread's reply count is highest, without the part
-after the semicolon, for example `*Long thread: 77 replies so far from 6
-participants over 56 days.*`. Never write such a line yourself and never
-change a figure in one. Follow it with one paragraph of roughly 60--100
-words on how the thread developed during the period and where it stands
-at the end. Do not cover these threads again under Key developments or
-In brief. This section counts toward the word range below.
+Write the digest as free-flowing prose in three sections, in this order,
+each opened by a second-level Markdown heading: `## The period in brief`,
+`## Key developments` and `## In brief`. The sections are:
 
 **The period in brief.** Two to four sentences. State the period, the
 overall volume and tone (how many active days, whether traffic was heavy or
@@ -58,7 +42,8 @@ absolutely should not miss.
 
 **Key developments.** Three to eight items (more for longer periods), each
 a short prose paragraph (roughly 50--100 words), one per topic or closely
-related group of topics. Use a second-level Markdown heading for each.
+related group of topics. Give each item a third-level Markdown heading
+(`###`) of its own.
 Within each paragraph: what happened, who the key participants were, what
 stage the topic reached by the end of the period. Be concise: state the
 essential facts without elaboration or repetition.
@@ -76,6 +61,16 @@ patches, test modernization, and anything that deserves a mention but not
 a full paragraph. This section should be generous -- it costs only one
 sentence per topic and ensures the digest has no blind spots.
 
+A thread that a sub-period digest marks with a long-thread line is an item
+like any other: it has no section of its own and is placed under Key
+developments or In brief by its importance. Every item about such a
+thread carries the long-thread line of the sub-period digest in which that
+thread's reply count is highest, without the part after the semicolon,
+directly under the item's heading or at the end of its In brief paragraph,
+for example `*Long thread: 77 replies so far from 6 participants over 56
+days.*`. Copy the line exactly; never write one yourself and never change
+a figure in one.
+
 ## Editorial judgment
 
 Your primary job is compression with minimal information loss. The daily
@@ -83,7 +78,9 @@ digests already filter for signal; your job is to filter the filtered.
 
 **Before writing, build an inventory.** Read every sub-period digest
 and list each distinct topic together with the sub-periods it appears
-in, its section placement (Key development / In brief),
+in, its section placement (Key development / In brief), its long-thread
+line (the one with the most replies) if a sub-period digest marks it as
+a long thread,
 and a rough importance ranking based on how much discussion or review
 attention it received. Sort this inventory in descending order of
 importance.
@@ -142,7 +139,8 @@ do not sacrifice coverage to stay short. After drafting, count the
 topics in your inventory that did not make it into the digest. If the
 word count is below the upper limit and topics were dropped, go back
 and add them -- you have room. A monthly digest below 1500 words almost
-certainly dropped too many topics.
+certainly dropped too many topics. Also check that every item about a
+topic with a long-thread line in your inventory carries that line.
 
 The tone is that of a knowledgeable colleague summarising what happened
 while the reader was away -- informed, candid, occasionally dry, never
