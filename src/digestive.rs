@@ -5,7 +5,6 @@
 //! repository via fast-import.
 
 use std::collections::BTreeMap;
-use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::OnceLock;
@@ -1476,8 +1475,8 @@ fn lookup_wc_status(
 ///
 /// Extract developments from each thread's complete same-day source
 /// before presenting the resulting topic packets to the editor, and
-/// record them in the threads' ledgers as of `git_ref`.  The longest
-/// threads also get their recent history from those ledgers.
+/// record them in the threads' ledgers as of `git_ref`.  Every long
+/// thread also gets its recent history from those ledgers.
 pub async fn generate_daily_digest(
     day: &str,
     threads: &[ThreadDayActivity],
@@ -1523,10 +1522,9 @@ pub async fn generate_daily_digest(
     Ok(DayDigestOutput { human, ai, ledgers })
 }
 
-/// Give the topics that lead a digest, in either mode, the recent history
-/// of their threads.  Each thread's ledger is read into `ledgers`,
-/// completed there where it lacks the days needed, and stays there for
-/// the caller to save.
+/// Give the topic of every long thread the recent history of its thread.
+/// Each thread's ledger is read into `ledgers`, completed there where it
+/// lacks the days needed, and stays there for the caller to save.
 async fn attach_history(
     day: &str,
     packets: &mut [TopicPacket],
@@ -1535,11 +1533,10 @@ async fn attach_history(
     cat: &mut impl BlobRead,
     backend: &Backend,
 ) -> Result<()> {
-    let mut leading = BTreeSet::new();
-    for mode in [&HUMAN_DIGEST_MODE, &AI_DIGEST_MODE] {
-        leading.extend(long_tier(packets, mode));
-    }
-    for packet in packets.iter_mut().filter(|p| leading.contains(&p.id)) {
+    for packet in packets
+        .iter_mut()
+        .filter(|packet| packet.activity.as_ref().is_some_and(|a| a.is_long()))
+    {
         let ledger = ledgers
             .entry(packet.root_dk.clone())
             .or_insert_with(|| thread_deltas::load(&packet.root_dk, git_ref, cat));
@@ -2162,10 +2159,14 @@ async fn select_digest_topics(
         "daily digest needs at least three source-grounded topics",
     );
     let long = long_tier(packets, mode);
+    // Today's news is what gets ranked, so the packets carry no history.
     let pool: Vec<TopicPacket> = packets
         .iter()
         .filter(|packet| !long.contains(&packet.id))
-        .cloned()
+        .map(|packet| TopicPacket {
+            history: Vec::new(),
+            ..packet.clone()
+        })
         .collect();
     let input = format!(
         "Date: {day}\nMode: {}\nThe editor has room for {} notable topics and \
@@ -7803,6 +7804,59 @@ Prose about completing subcommands of the new history command.
         // The days that were backfilled are in the ledger that gets saved.
         assert_eq!(ledgers.keys().collect::<Vec<_>>(), [&dks[0]]);
         assert!(ledgers[&dks[0]].day(days[2]).is_some());
+    }
+
+    /// Not only the leading long threads have a history: a long thread
+    /// that is merely an item of the digest has one too.
+    #[tokio::test]
+    async fn test_every_long_threads_history_is_attached() {
+        use crate::ai_backend::Backend;
+
+        let (mut blobs, days, dks) = daily_thread(4);
+        let mut packets = selection_packets(7);
+        for (index, packet) in packets.iter_mut().enumerate() {
+            packet.root_dk = dks[0].clone();
+            // The last two are beyond the five longest.
+            packet.activity = long_activity(30 - index, 1);
+        }
+        let mut ledgers = BTreeMap::new();
+
+        attach_history(
+            days[3],
+            &mut packets,
+            &mut ledgers,
+            "main",
+            &mut blobs,
+            &Backend::Mock { nth_word: 1 },
+        )
+        .await
+        .unwrap();
+
+        assert!(packets.iter().all(|packet| !packet.history.is_empty()));
+    }
+
+    /// The ranking is about today's news, so a ranked long thread's
+    /// history stays out of its input.
+    #[tokio::test]
+    async fn test_the_ranking_does_not_see_a_long_threads_history() {
+        let mut packets = selection_packets(10);
+        // The five longest threads lead; the sixth is ranked.
+        for (index, packet) in packets[4..].iter_mut().enumerate() {
+            packet.activity = long_activity(50 - index * 4, 1);
+        }
+        packets[9].history = vec!["[2026/09/30/08-00-00 by Alice] Alice posted v1.".to_string()];
+        let leading = ["T05", "T06", "T07", "T08", "T09"];
+        let (server, backend, _) =
+            scripted_digest_backend(vec![digest_with_long_threads(&leading)], "").await;
+
+        generate_digest_mode(DIGEST_DAY, &HUMAN_DIGEST_MODE, &packets, &backend)
+            .await
+            .unwrap();
+
+        let requests = server.received_requests().await.unwrap();
+        let ranker = inputs_to(&requests, DAILY_SELECT_AGENT);
+        assert!(ranker[0].contains("TOPIC T10\n"));
+        assert!(!ranker[0].contains("EARLIER DEVELOPMENTS"));
     }
 
     fn long_activity(replies: usize, messages_today: usize) -> Option<ThreadActivity> {

@@ -123,8 +123,8 @@ five long threads with a noteworthy update that day, longest first, and
 the editor writes one subsection for each.  Code adds a line under the
 heading of every long thread (or at the end of its in-brief bullet)
 that states its size from the archive; the editor never writes it, and
-its words count toward the digest's word window.  The items of the
-leading long threads also see the thread's recent earlier developments
+its words count toward the digest's word window.  The items of every
+long thread also see the thread's recent earlier developments
 from its ledger, which are evidence for the audit but never today's
 news.  Weekly and monthly digests lead with their long threads too, at
 most eight and ten: the editor merges a thread's days into one
