@@ -178,6 +178,10 @@ cycle at its first push.
   moved to `daily-digest.log.1` when it grows past 10 MB.  The endpoint of
   Azure OpenAI is replaced by `<endpoint>` in what the cycle prints, on the
   terminal and in the log, as an error message may quote it.
+- `--status` is read-only, and does not even create the work directory:
+  it says whether a cycle is running (and since when), how many commits
+  of the corpus are not pushed yet, the newest commits of the corpus, and
+  the end of the log, which shows how the last cycle ended.
 - `--start-in-tmux` runs the script in a new, detached window named
   `daily-digest` of the tmux session, unless such a window with a live
   pane exists, and fails if there is no tmux session.  The window gets

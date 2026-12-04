@@ -4,11 +4,13 @@
 # lore-git-md corpus, then summarize them and write the digests, as the
 # retired "Daily digest" GitHub workflow did.
 #
-# Usage: daily-digest.sh [--once | --register-task | --start-in-tmux]
+# Usage: daily-digest.sh [--once | --status | --register-task | --start-in-tmux]
 #
 # Without an option, the script runs one cycle after the other, forever; a
 # cycle starts at least an hour after the previous one did.  --once runs a
-# single cycle.  --start-in-tmux runs the script in a new window of the tmux
+# single cycle.  --status shows whether a cycle is running, how the cycles
+# ended last, and what the corpus has that is not pushed yet, and changes
+# nothing.  --start-in-tmux runs the script in a new window of the tmux
 # session, unless it runs in one already.  --register-task registers a
 # Windows scheduled task that does that every hour.
 #
@@ -33,7 +35,8 @@ set -eu
 # $0 may be relative, so this has to come before changing the directory.
 script=$(cd "$(dirname "$0")" && pwd)/${0##*/}
 work_dir=${LORE_GIT_MD_WORK_DIR:-.}
-mkdir -p "$work_dir"
+# --status only looks, so it does not create the work directory.
+test "${1-}" = --status || mkdir -p "$work_dir"
 cd "$work_dir"
 work_dir=$PWD
 # Relative names: update-lore-git-md puts the name of the archive into the
@@ -209,9 +212,11 @@ fetch_repos () {
 }
 
 # Push both refs at once: update-lore-git-md insists that they carry the same
-# Source-Commit trailer.
+# Source-Commit trailer.  A bare clone has no fetch refspec, so the push does
+# not move the tracking ref that --status counts the unpushed commits from.
 push_corpus () {
 	target_git push --atomic origin refs/heads/main refs/notes/msgid
+	target_git update-ref refs/remotes/origin/main refs/heads/main
 }
 
 # Run the script in a new window of the tmux session, unless a window of that
@@ -315,6 +320,33 @@ run_once () {
 	return $status
 }
 
+# Show what the cycles are doing and have done, without changing anything.
+show_status () {
+	echo "Work directory: $work_dir"
+	owner=$(cat "$lock_dir/pid" 2>/dev/null || :)
+	if test -n "$owner" && kill -0 "$owner" 2>/dev/null
+	then
+		echo "A cycle is running: process $owner, since" \
+			"$(date -u -r "$lock_dir" +%Y-%m-%dT%H:%M:%SZ)"
+	else
+		echo "No cycle is running"
+	fi
+	if test -d "$target_repo"
+	then
+		unpushed=$(target_git rev-list --count \
+			refs/remotes/origin/main..refs/heads/main 2>/dev/null ||
+			echo unknown)
+		echo "Commits of the corpus that are not pushed: $unpushed"
+		echo "The newest commits of the corpus:"
+		target_git log -3 --format='  %h %cI %s' refs/heads/main || :
+	fi
+	if test -f "$log_file"
+	then
+		echo "The end of $log_file:"
+		tail -n 8 "$log_file" | sed 's/^/  /'
+	fi
+}
+
 # Run one cycle after the other.  A cycle that fails is reported, and the
 # next one starts when it is due.  Every cycle is a process of its own:
 # the shell ignores `set -e` in a function that is called like
@@ -337,7 +369,8 @@ run_forever () {
 case "${1-}" in
 '') run_forever ;;
 --once) run_once ;;
+--status) show_status ;;
 --register-task) register_task ;;
 --start-in-tmux) start_in_tmux ;;
-*) die "Usage: $0 [--once | --register-task | --start-in-tmux]" ;;
+*) die "Usage: $0 [--once | --status | --register-task | --start-in-tmux]" ;;
 esac
