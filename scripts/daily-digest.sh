@@ -4,8 +4,8 @@
 # lore-git-md corpus, then summarize them and write the digests, as the
 # retired "Daily digest" GitHub workflow did.
 #
-# Usage: daily-digest.sh [--once | --check | --status | --register-task |
-#                         --start-in-tmux]
+# Usage: daily-digest.sh [--debug] [--once | --check | --status |
+#                         --register-task | --start-in-tmux]
 #
 # Without an option, the script runs one cycle after the other, forever; a
 # cycle starts at least an hour after the previous one did.  --once runs a
@@ -16,7 +16,10 @@
 # is running, how the cycles ended last, and what the corpus has that is not
 # pushed yet, and changes nothing.  --start-in-tmux runs the script in a new
 # window of the tmux session, unless it runs in one already.  --register-task
-# registers a Windows scheduled task that does that every hour.
+# registers a Windows scheduled task that does that every hour.  --debug,
+# which comes first, traces what the script does (the endpoint is left out)
+# and has digestive keep the prompts and answers of its daily digests in
+# trace/ of the work directory.
 #
 # LORE_GIT_MD_WORK_DIR names the work directory (default: the current
 # directory), which is created if missing and which the script changes into.
@@ -35,6 +38,14 @@
 # terminal and in the log, has the endpoint replaced by <endpoint>.
 
 set -eu
+
+# --debug has to come first; the usage above says what it does.
+debug=
+if test "${1-}" = --debug
+then
+	debug=1
+	shift
+fi
 
 # $0 may be relative, so this has to come before changing the directory.
 script=$(cd "$(dirname "$0")" && pwd)/${0##*/}
@@ -75,6 +86,8 @@ target_git () {
 # time in UTC in front of every line, to the log.  The endpoint of Azure OpenAI
 # is replaced by <endpoint> in both, as an error message may quote it.
 log_lines () {
+	# Tracing this would show every line, endpoint included, again and again.
+	{ set +x; } 2>/dev/null
 	export TZ=UTC0
 	while IFS= read -r line || test -n "$line"
 	do
@@ -117,7 +130,7 @@ take_lock () {
 # ~/.lore-git-md-endpoint: a scheduled task or a tmux window does not get the
 # variables of the shell that started it.  A file written on Windows may start
 # with a UTF-8 byte order mark and end in CR LF, or in no line ending at all.
-read_endpoint () {
+take_endpoint () {
 	test -z "${AZURE_OPENAI_ENDPOINT-}" || return 0
 	endpoint_file=$HOME/.lore-git-md-endpoint
 	test -f "$endpoint_file" || return 0
@@ -128,6 +141,13 @@ read_endpoint () {
 	test -n "$AZURE_OPENAI_ENDPOINT" ||
 		die "No endpoint on the first line of $endpoint_file"
 	export AZURE_OPENAI_ENDPOINT
+}
+
+# Not even --debug shows the endpoint.
+read_endpoint () {
+	{ set +x; } 2>/dev/null
+	take_endpoint
+	test -z "$debug" || set -x
 }
 
 # Clone the repositories that do not exist yet.  The archive comes with all
@@ -235,7 +255,8 @@ start_in_tmux () {
 		return
 	fi
 	tmux new-window -d -n "$window_name" -c "$work_dir" "$(printf '%q ' \
-		env "LORE_GIT_MD_WORK_DIR=$work_dir" "$BASH" "$script")"
+		env "LORE_GIT_MD_WORK_DIR=$work_dir" "$BASH" "$script" \
+		${debug:+--debug})"
 }
 
 # Register a Windows scheduled task that runs this script with
@@ -356,15 +377,17 @@ show_status () {
 # Nothing is changed, except that the helper is downloaded if it is not here
 # yet.  The endpoint is never printed.
 check_setup () {
+	# Some of the commands below have the endpoint in them.
+	{ set +x; } 2>/dev/null
 	failed=0
 	ok () { echo "ok: $*"; }
 	fail () { echo "FAIL: $*"; failed=$((failed + 1)); }
 
-	if ! err=$(read_endpoint 2>&1)
+	if ! err=$(take_endpoint 2>&1)
 	then
 		fail "$err"
 	else
-		read_endpoint
+		take_endpoint
 		case ${AZURE_OPENAI_ENDPOINT-} in
 		https://?*) ok "The endpoint of Azure OpenAI is set" ;;
 		'') fail "There is no endpoint: set AZURE_OPENAI_ENDPOINT or put it on the first line of ~/.lore-git-md-endpoint" ;;
@@ -428,8 +451,8 @@ run_forever () {
 	do
 		started=$SECONDS
 		status=0
-		LORE_GIT_MD_WORK_DIR=$work_dir "$BASH" "$script" --once ||
-			status=$?
+		LORE_GIT_MD_WORK_DIR=$work_dir "$BASH" "$script" \
+			${debug:+--debug} --once || status=$?
 		test $status -eq 0 || say "Cycle failed with status $status"
 
 		remaining=$((3600 - (SECONDS - started)))
@@ -437,12 +460,21 @@ run_forever () {
 	done
 }
 
-case "${1-}" in
-'') run_forever ;;
---once) run_once ;;
---check) check_setup ;;
---status) show_status ;;
---register-task) register_task ;;
---start-in-tmux) start_in_tmux ;;
-*) die "Usage: $0 [--once | --check | --status | --register-task | --start-in-tmux]" ;;
+if test -n "$debug"
+then
+	DIGESTIVE_TRACE_DIR=$work_dir/trace/$(date -u +%Y%m%dT%H%M%SZ)
+	export DIGESTIVE_TRACE_DIR RUST_BACKTRACE=1
+	set -x
+fi
+
+# The number of arguments is part of the pattern, so that one that is out of
+# place, such as --debug after --once, is an error and not ignored.
+case "$#:${1-}" in
+0:) run_forever ;;
+1:--once) run_once ;;
+1:--check) check_setup ;;
+1:--status) show_status ;;
+1:--register-task) register_task ;;
+1:--start-in-tmux) start_in_tmux ;;
+*) die "Usage: $0 [--debug] [--once | --check | --status | --register-task | --start-in-tmux]" ;;
 esac

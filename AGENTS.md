@@ -178,6 +178,11 @@ cycle at its first push.
   moved to `daily-digest.log.1` when it grows past 10 MB.  The endpoint of
   Azure OpenAI is replaced by `<endpoint>` in what the cycle prints, on the
   terminal and in the log, as an error message may quote it.
+- `--debug` (which has to come first, and goes on to the cycles of the
+  loop and the tmux window) traces what the script does with `set -x`,
+  leaving out the endpoint, and has `digestive` keep the prompts and
+  answers of its daily digests in `trace/<time>/` of the work directory
+  (`DIGESTIVE_TRACE_DIR`), with backtraces for panics.
 - `--check` tries what a cycle needs and prints `ok:` or `FAIL:` for
   each thing: the endpoint (set and an https URL, never printed), the
   helper (downloaded if it is not here yet, the only change it makes; a
@@ -365,8 +370,9 @@ rewrite that could have changed file contents.
 - `prompts/git-daily-digest.md` — daily digest prompt
 - `prompts/git-periodic-digest.md` — weekly/monthly digest prompt
 - `scripts/daily-digest.sh` — runs cycles of `update-lore-git-md` and
-  `digestive`: clones, downloads the helper, fetches, pushes; options for
-  tmux and a Windows scheduled task
+  `digestive`: clones, downloads the helper, fetches, pushes; a log, a
+  lock, `--check`, `--status` and `--debug` for finding out what went
+  wrong; options for tmux and a Windows scheduled task
 - `Cargo.toml` — dependencies and project metadata
 - `build.rs` — embeds a manifest that asks for no elevation in the Windows
   executables; without one, Windows takes `update-lore-git-md.exe` for an
