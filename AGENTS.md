@@ -159,7 +159,11 @@ never shallow; `lore-git-md.git`, the corpus, cloned with
 `--filter=blob:none`; and `helper/`, with one directory of executables
 per release.  Without an option, the script runs cycles forever, each
 starting at least an hour after the previous one did; a failed cycle is
-reported and the next one still follows.
+reported and the next one still follows.  Nothing waits for a person to
+answer: Git and the Git Credential Manager are told to fail instead of
+asking for a credential (`GIT_TERMINAL_PROMPT=0`, `GCM_INTERACTIVE=false`
+and `GIT_ASKPASS=false`), because a prompt that nobody sees stalls a
+cycle at its first push.
 
 - `--once` runs a single cycle.  The loop runs each cycle as a process
   of its own, because the shell ignores `set -e` in a function that is

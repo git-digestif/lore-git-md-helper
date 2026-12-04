@@ -20,7 +20,9 @@
 # lore-git-md-helper.  The endpoint of Azure OpenAI must be in
 # AZURE_OPENAI_ENDPOINT or, if that is unset or empty, on the first line of
 # ~/.lore-git-md-endpoint, and `az login` must have been run: the Azure access
-# tokens come from the Azure CLI, not from an API key.
+# tokens come from the Azure CLI, not from an API key.  Nothing waits for a
+# person to answer: Git and the Git Credential Manager fail instead of
+# asking for a credential.
 
 set -eu
 
@@ -38,6 +40,11 @@ source_url=https://lore.kernel.org/git/1
 target_url=https://github.com/git-digestif/lore-git-md.git
 task_name=lore-git-md-daily-digest
 window_name=daily-digest
+
+# Nobody is there to answer a prompt when this runs from a scheduled task or a
+# tmux window, and a credential dialog that nobody sees stalls the cycle at its
+# first push.  So Git and the Git Credential Manager give up instead of asking.
+export GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=false GIT_ASKPASS=false
 
 die () {
 	echo "$*" >&2
