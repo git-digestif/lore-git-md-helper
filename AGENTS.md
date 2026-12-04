@@ -171,7 +171,13 @@ cycle at its first push.
   `daily-digest.lock` of the work directory with the process ID of its
   owner, so that two cycles do not fight over the repositories and pay
   for the same model requests twice; the lock of a process that is gone,
-  or one older than six hours, is taken over.
+  or one older than six hours, is taken over.  The cycle appends to
+  `daily-digest.log` in the work directory: when it started, everything
+  it prints with the time in UTC in front of every line (the terminal
+  gets the lines without it), and the status it ended with.  The log is
+  moved to `daily-digest.log.1` when it grows past 10 MB.  The endpoint of
+  Azure OpenAI is replaced by `<endpoint>` in what the cycle prints, on the
+  terminal and in the log, as an error message may quote it.
 - `--start-in-tmux` runs the script in a new, detached window named
   `daily-digest` of the tmux session, unless such a window with a live
   pane exists, and fails if there is no tmux session.  The window gets

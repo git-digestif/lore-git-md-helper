@@ -23,7 +23,10 @@
 # tokens come from the Azure CLI, not from an API key.  Nothing waits for a
 # person to answer: Git and the Git Credential Manager fail instead of
 # asking for a credential.  Only one cycle runs at a time: the directory
-# daily-digest.lock of the work directory is the lock.
+# daily-digest.lock of the work directory is the lock.  Every cycle is logged in
+# daily-digest.log of the work directory, with the time in UTC before each line;
+# the log is moved aside when it grows past 10 MB.  What a cycle prints, on the
+# terminal and in the log, has the endpoint replaced by <endpoint>.
 
 set -eu
 
@@ -42,6 +45,10 @@ target_url=https://github.com/git-digestif/lore-git-md.git
 task_name=lore-git-md-daily-digest
 window_name=daily-digest
 lock_dir=$work_dir/daily-digest.lock
+log_file=$work_dir/daily-digest.log
+# The log is moved aside, replacing the one before it, when it grows past this
+# many bytes.
+log_limit=10000000
 
 # Nobody is there to answer a prompt when this runs from a scheduled task or a
 # tmux window, and a credential dialog that nobody sees stalls the cycle at its
@@ -57,6 +64,26 @@ target_git () {
 	git --git-dir="$target_repo" "$@"
 }
 
+# Copy what comes in on the standard input to the standard output and, with the
+# time in UTC in front of every line, to the log.  The endpoint of Azure OpenAI
+# is replaced by <endpoint> in both, as an error message may quote it.
+log_lines () {
+	export TZ=UTC0
+	while IFS= read -r line || test -n "$line"
+	do
+		test -z "${AZURE_OPENAI_ENDPOINT-}" ||
+			line=${line//"$AZURE_OPENAI_ENDPOINT"/<endpoint>}
+		printf '%s\n' "$line"
+		printf '%(%Y-%m-%dT%H:%M:%SZ)T %s\n' -1 "$line" >>"$log_file"
+		line=
+	done
+}
+
+# Say it on the standard error and in the log.
+say () {
+	printf '%s\n' "$*" | log_lines >&2
+}
+
 # Let only one cycle run at a time: two would fight over the repositories and
 # pay for the same model requests twice.  The lock is a directory holding the
 # process ID of its owner.  The lock of a process that is gone (a reboot, a
@@ -68,9 +95,10 @@ take_lock () {
 		if test -n "$owner" && kill -0 "$owner" 2>/dev/null &&
 			test -z "$(find "$lock_dir" -maxdepth 0 -mmin +360)"
 		then
-			die "Another cycle is running: process $owner holds $lock_dir"
+			say "Another cycle is running: process $owner holds $lock_dir"
+			exit 1
 		fi
-		echo "Taking over the stale lock $lock_dir" >&2
+		say "Taking over the stale lock $lock_dir"
 		rm -rf "$lock_dir"
 		mkdir "$lock_dir" || die "Could not take the lock $lock_dir"
 	fi
@@ -242,7 +270,6 @@ register_task () {
 }
 
 cycle () {
-	read_endpoint
 	clone_repos
 	install_helper
 	fetch_repos
@@ -265,6 +292,29 @@ cycle () {
 	return $status
 }
 
+# Run one cycle.  What it prints goes to the terminal and, with the time in
+# front of every line, to the log, which also says when the cycle started and
+# how it ended.
+run_once () {
+	take_lock
+	# 2>/dev/null comes first: the shell reports a failing < before it applies.
+	test "$(wc -c 2>/dev/null <"$log_file" || echo 0)" -lt $log_limit ||
+		mv -f "$log_file" "$log_file.1"
+	say "Cycle started (process $$)"
+	# Read here, not in the cycle, so that its output can leave it out.
+	if ! err=$(read_endpoint 2>&1)
+	then
+		say "$err"
+		say "Cycle finished with status 1"
+		return 1
+	fi
+	read_endpoint
+	{ cycle; } 2>&1 | log_lines
+	status=${PIPESTATUS[0]}
+	say "Cycle finished with status $status"
+	return $status
+}
+
 # Run one cycle after the other.  A cycle that fails is reported, and the
 # next one starts when it is due.  Every cycle is a process of its own:
 # the shell ignores `set -e` in a function that is called like
@@ -277,8 +327,7 @@ run_forever () {
 		status=0
 		LORE_GIT_MD_WORK_DIR=$work_dir "$BASH" "$script" --once ||
 			status=$?
-		test $status -eq 0 ||
-			echo "$(date): cycle failed with status $status" >&2
+		test $status -eq 0 || say "Cycle failed with status $status"
 
 		remaining=$((3600 - (SECONDS - started)))
 		test $remaining -le 0 || sleep $remaining
@@ -287,7 +336,7 @@ run_forever () {
 
 case "${1-}" in
 '') run_forever ;;
---once) take_lock; cycle ;;
+--once) run_once ;;
 --register-task) register_task ;;
 --start-in-tmux) start_in_tmux ;;
 *) die "Usage: $0 [--once | --register-task | --start-in-tmux]" ;;
