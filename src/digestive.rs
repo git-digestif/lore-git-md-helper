@@ -5,7 +5,6 @@
 //! repository via fast-import.
 
 use std::collections::BTreeMap;
-use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::OnceLock;
@@ -1476,8 +1475,8 @@ fn lookup_wc_status(
 ///
 /// Extract developments from each thread's complete same-day source
 /// before presenting the resulting topic packets to the editor, and
-/// record them in the threads' ledgers as of `git_ref`.  The longest
-/// threads also get their recent history from those ledgers.
+/// record them in the threads' ledgers as of `git_ref`.  Every long
+/// thread also gets its recent history from those ledgers.
 pub async fn generate_daily_digest(
     day: &str,
     threads: &[ThreadDayActivity],
@@ -1523,10 +1522,9 @@ pub async fn generate_daily_digest(
     Ok(DayDigestOutput { human, ai, ledgers })
 }
 
-/// Give the topics that lead a digest, in either mode, the recent history
-/// of their threads.  Each thread's ledger is read into `ledgers`,
-/// completed there where it lacks the days needed, and stays there for
-/// the caller to save.
+/// Give the topic of every long thread the recent history of its thread.
+/// Each thread's ledger is read into `ledgers`, completed there where it
+/// lacks the days needed, and stays there for the caller to save.
 async fn attach_history(
     day: &str,
     packets: &mut [TopicPacket],
@@ -1535,11 +1533,10 @@ async fn attach_history(
     cat: &mut impl BlobRead,
     backend: &Backend,
 ) -> Result<()> {
-    let mut leading = BTreeSet::new();
-    for mode in [&HUMAN_DIGEST_MODE, &AI_DIGEST_MODE] {
-        leading.extend(long_tier(packets, mode));
-    }
-    for packet in packets.iter_mut().filter(|p| leading.contains(&p.id)) {
+    for packet in packets
+        .iter_mut()
+        .filter(|packet| packet.activity.as_ref().is_some_and(|a| a.is_long()))
+    {
         let ledger = ledgers
             .entry(packet.root_dk.clone())
             .or_insert_with(|| thread_deltas::load(&packet.root_dk, git_ref, cat));
@@ -2041,7 +2038,6 @@ struct DigestMode {
     label: &'static str,
     min_words: usize,
     max_words: usize,
-    long_limit: usize,
     /// Whether the note on a long thread names its root date-key, which is
     /// how a reader finds the thread file.
     thread_roots: bool,
@@ -2053,7 +2049,6 @@ const HUMAN_DIGEST_MODE: DigestMode = DigestMode {
     label: "human",
     min_words: 500,
     max_words: 900,
-    long_limit: 5,
     thread_roots: false,
     notable_count: 3,
     brief_limit: 8,
@@ -2063,7 +2058,6 @@ const AI_DIGEST_MODE: DigestMode = DigestMode {
     label: "ai",
     min_words: 600,
     max_words: 1400,
-    long_limit: 5,
     thread_roots: true,
     notable_count: 5,
     brief_limit: 12,
@@ -2071,8 +2065,6 @@ const AI_DIGEST_MODE: DigestMode = DigestMode {
 
 #[derive(Debug)]
 struct TopicSelection {
-    /// Long threads with a noteworthy update today; they lead the digest.
-    long: Vec<String>,
     notable: Vec<String>,
     brief: Vec<String>,
 }
@@ -2082,34 +2074,10 @@ impl TopicSelection {
         let mut brief = ranking.split_off(mode.notable_count.min(ranking.len()));
         brief.truncate(mode.brief_limit);
         Self {
-            long: Vec::new(),
             notable: ranking,
             brief,
         }
     }
-}
-
-/// The topics that lead a digest: the longest threads among the topics
-/// with a noteworthy update today, as many as the mode has room for.  At
-/// least three topics are always left for the ranking.
-fn long_tier(packets: &[TopicPacket], mode: &DigestMode) -> Vec<String> {
-    let mut long: Vec<_> = packets
-        .iter()
-        .filter_map(|packet| {
-            let activity = packet.activity.as_ref().filter(|a| a.is_long())?;
-            Some((activity, &packet.id))
-        })
-        .collect();
-    long.sort_by(|(a, a_id), (b, b_id)| {
-        b.replies
-            .cmp(&a.replies)
-            .then(b.messages_today.cmp(&a.messages_today))
-            .then(a_id.cmp(b_id))
-    });
-    long.into_iter()
-        .take(mode.long_limit.min(packets.len().saturating_sub(3)))
-        .map(|(_, id)| id.clone())
-        .collect()
 }
 
 fn response_json(raw: &str) -> Result<&str> {
@@ -2152,7 +2120,6 @@ async fn select_digest_topics(
 ) -> Result<TopicSelection> {
     if is_mock(backend) {
         return Ok(TopicSelection {
-            long: Vec::new(),
             notable: packets.iter().map(|packet| packet.id.clone()).collect(),
             brief: Vec::new(),
         });
@@ -2161,11 +2128,13 @@ async fn select_digest_topics(
         packets.len() >= 3,
         "daily digest needs at least three source-grounded topics",
     );
-    let long = long_tier(packets, mode);
+    // Today's news is what gets ranked, so the packets carry no history.
     let pool: Vec<TopicPacket> = packets
         .iter()
-        .filter(|packet| !long.contains(&packet.id))
-        .cloned()
+        .map(|packet| TopicPacket {
+            history: Vec::new(),
+            ..packet.clone()
+        })
         .collect();
     let input = format!(
         "Date: {day}\nMode: {}\nThe editor has room for {} notable topics and \
@@ -2187,10 +2156,7 @@ async fn select_digest_topics(
         trace_digest_attempt(mode.label, attempt, "selection-output.txt", &raw)?;
         match parse_topic_ranking(&raw, &pool) {
             Ok(ranking) => {
-                return Ok(TopicSelection {
-                    long,
-                    ..TopicSelection::from_ranking(ranking, mode)
-                });
+                return Ok(TopicSelection::from_ranking(ranking, mode));
             }
             Err(err) if attempt == 1 => {
                 eprintln!("[digestive] topic selection rejected: {err:#}");
@@ -2206,58 +2172,30 @@ async fn select_digest_topics(
 }
 
 fn selection_issue(digest: &str, selection: &TopicSelection) -> Option<String> {
-    let sections = audit_sections(digest);
-    let headings = |long: bool| -> Vec<&str> {
-        sections
+    let headings: Vec<&str> = audit_sections(digest)
+        .iter()
+        .filter(|section| {
+            section
+                .lines
+                .first()
+                .is_some_and(|(_, line)| line.trim_start().starts_with("### "))
+        })
+        .filter_map(|section| section.topic_id)
+        .collect();
+    let exact = headings.len() == selection.notable.len()
+        && selection
+            .notable
             .iter()
-            .filter(|section| section.long == long)
-            .filter(|section| {
-                section
-                    .lines
-                    .first()
-                    .is_some_and(|(_, line)| line.trim_start().starts_with("### "))
-            })
-            .filter_map(|section| section.topic_id)
-            .collect()
-    };
-    let is_exactly = |found: Vec<&str>, expected: &[String]| {
-        found.len() == expected.len() && expected.iter().all(|id| found.contains(&id.as_str()))
-    };
-    let has_long_section = digest.lines().any(|line| {
-        line.trim()
-            .strip_prefix("## ")
-            .is_some_and(|heading| label_key(heading) == "long threads")
-    });
-    let mut issues = Vec::new();
-    if selection.long.is_empty() {
-        if has_long_section {
-            issues.push(
-                "no topic is assigned to `## Long threads`; leave that section out".to_string(),
-            );
-        }
-    } else if !is_exactly(headings(true), &selection.long) {
-        issues.push(format!(
-            "long-thread headings under `## Long threads` must use exactly \
-             these selected IDs: {}",
-            selection.long.join(", ")
-        ));
-    }
-    if !is_exactly(headings(false), &selection.notable) {
-        issues.push(format!(
+            .all(|id| headings.contains(&id.as_str()));
+    (!exact).then(|| {
+        format!(
             "notable headings must use exactly these selected IDs: {}",
             selection.notable.join(", ")
-        ));
-    }
-    (!issues.is_empty()).then(|| issues.join("; "))
+        )
+    })
 }
 
 const DIGEST_H2_SEQUENCE: [&str; 3] = ["the day in brief", "notable threads", "in brief"];
-const DIGEST_H2_SEQUENCE_WITH_LONG: [&str; 4] = [
-    "long threads",
-    "the day in brief",
-    "notable threads",
-    "in brief",
-];
 
 const GENERIC_LABELS: [&str; 10] = [
     "key details",
@@ -2295,30 +2233,19 @@ async fn generate_digest_mode(
     let label = mode.label;
     let selection = select_digest_topics(day, mode, packets, backend).await?;
     let ids: Vec<_> = selection
-        .long
+        .notable
         .iter()
-        .chain(&selection.notable)
         .chain(&selection.brief)
         .map(String::as_str)
         .collect();
-    let long_ids: Vec<_> = selection.long.iter().map(String::as_str).collect();
     let selected = ids.iter().map(|id| {
         packets
             .iter()
             .find(|packet| packet.id == *id)
             .expect("selected ID was validated against source packets")
     });
-    let long_line = if long_ids.is_empty() {
-        String::new()
-    } else {
-        format!(
-            "Use exactly these IDs for long-thread headings: {}.\n",
-            long_ids.join(", ")
-        )
-    };
     let user_msg = format!(
         "Date: {day}\n\nSELECTED TOPICS ONLY:\n\
-         {long_line}\
          Use exactly these IDs for notable headings: {}.\n\
          Other entries may only use these in-brief IDs: {}.\n\
          This is a selected subset, not an inventory of all activity.\n\n{}",
@@ -2354,7 +2281,7 @@ async fn generate_digest_mode(
     for attempt in 1.. {
         let prompt = format!(
             "Mode: {label}\n\n{user_msg}\n\n{}{correction}",
-            output_contract(&window, &ids, &long_ids),
+            output_contract(&window, &ids),
         );
         let raw = if let Some((draft, findings)) = revision.take() {
             revise_digest_items(
@@ -2613,8 +2540,6 @@ fn trace_digest_attempt(label: &str, attempt: usize, suffix: &str, content: &str
 
 struct AuditSection<'a> {
     topic_id: Option<&'a str>,
-    /// Whether the item sits under `## Long threads`.
-    long: bool,
     lines: Vec<(usize, &'a str)>,
 }
 
@@ -2622,7 +2547,6 @@ fn audit_sections(digest: &str) -> Vec<AuditSection<'_>> {
     let mut sections: Vec<AuditSection<'_>> = Vec::new();
     let mut current = None;
     let mut in_brief = false;
-    let mut in_long = false;
     let mut fenced = false;
     for (index, line) in digest.lines().enumerate() {
         let trimmed = line.trim();
@@ -2631,11 +2555,9 @@ fn audit_sections(digest: &str) -> Vec<AuditSection<'_>> {
                 current = None;
                 let heading = label_key(heading);
                 in_brief = heading == "in brief";
-                in_long = heading == "long threads";
                 if heading == "the day in brief" {
                     sections.push(AuditSection {
                         topic_id: None,
-                        long: false,
                         lines: Vec::new(),
                     });
                     current = Some(sections.len() - 1);
@@ -2651,7 +2573,6 @@ fn audit_sections(digest: &str) -> Vec<AuditSection<'_>> {
             if let Some(topic_id) = item.and_then(|text| split_topic_tag(text).0) {
                 sections.push(AuditSection {
                     topic_id: Some(topic_id),
-                    long: in_long,
                     lines: Vec::new(),
                 });
                 current = Some(sections.len() - 1);
@@ -2810,31 +2731,16 @@ fn parse_audit_verdict(
     Ok(issues)
 }
 
-fn output_contract(mode: &DigestMode, ids: &[&str], long_ids: &[&str]) -> String {
-    let (long_heading, long_rule) = if long_ids.is_empty() {
-        (String::new(), String::new())
-    } else {
-        (
-            "`## Long threads`, ".to_string(),
-            format!(
-                "- Exactly one level-3 heading for each long-thread ID ({}), all \
-                 between `## Long threads` and `## The day in brief`, each naming \
-                 one thread's actual work and subsystem. No other topic goes under \
-                 `## Long threads`.\n",
-                long_ids.join(", "),
-            ),
-        )
-    };
+fn output_contract(mode: &DigestMode, ids: &[&str]) -> String {
     format!(
         "FINAL OUTPUT CONTRACT -- CHECKED MECHANICALLY BEFORE PUBLICATION:\n\
          - Length: {}-{} words, excluding internal topic tags. Aim for {} words \
          so there is room for correction. Omit lower-priority topics rather \
          than overrun or strip necessary context: when over, drop in-brief \
          bullets first (an empty `## In brief` section is fine), then shorten \
-         notable subsections, and shorten long-thread subsections last.\n\
+         notable subsections.\n\
          - Exactly these level-2 headings, in this order and no others: \
-         {long_heading}`## The day in brief`, `## Notable threads`, `## In brief`.\n\
-         {long_rule}\
+         `## The day in brief`, `## Notable threads`, `## In brief`.\n\
          - Exactly three to six level-3 headings, all between \
          `## Notable threads` and `## In brief`, each naming one thread's \
          actual work and subsystem, and no two alike.\n\
@@ -2843,14 +2749,14 @@ fn output_contract(mode: &DigestMode, ids: &[&str], long_ids: &[&str]) -> String
          the one topic packet that section is written from. The only valid \
          IDs are: {}.\n\
          - Each selected topic ID appears only once in the whole digest: a topic \
-         is either a long-thread or notable-thread subsection or an in-brief \
-         bullet, never more than one of these, and never twice. You are not \
+         is either a notable-thread subsection or an in-brief bullet, never \
+         both, and never twice. You are not \
          required to cover every notable or in-brief packet. \
          Select only as many topics as fit the word budget with useful context.\n\
          - Never write `no new developments`, `nothing new`, or any other \
          inactivity phrase. A topic you have nothing to say about is left \
          out; it is never described as quiet.\n\
-         - Inside `## Long threads` and `## Notable threads`: prose only. No \
+         - Inside `## Notable threads`: prose only. No \
          deeper headings, no numbered lists, and no label headings or bold \
          pseudo-labels such as `Key details`, `Key developments`, `Status`, \
          `Impact`, `What changed` or `Why it matters`.\n\
@@ -3154,7 +3060,6 @@ fn validate_digest(md: &str, mode: &DigestMode, ids: &[&str], day: &str) -> Vec<
                 in_brief_item = false;
                 let key = label_key(text);
                 section = match key.as_str() {
-                    "long threads" => 3,
                     "the day in brief" => 0,
                     "notable threads" => 1,
                     "in brief" => 2,
@@ -3170,10 +3075,10 @@ fn validate_digest(md: &str, mode: &DigestMode, ids: &[&str], day: &str) -> Vec<
                 }
                 h3.push(label_key(named));
                 notable_h3 += usize::from(section == 1);
-                outside += usize::from(!matches!(section, 1 | 3));
+                outside += usize::from(section != 1);
                 generic += usize::from(is_generic_label(named));
             }
-            0 if matches!(section, 1 | 3) => {
+            0 if section == 1 => {
                 numbered += usize::from(numbered_re.is_match(line));
                 generic += usize::from(
                     bold_re
@@ -3231,10 +3136,9 @@ fn validate_digest(md: &str, mode: &DigestMode, ids: &[&str], day: &str) -> Vec<
                 .into(),
         );
     }
-    if h2 != DIGEST_H2_SEQUENCE && h2 != DIGEST_H2_SEQUENCE_WITH_LONG {
+    if h2 != DIGEST_H2_SEQUENCE {
         issues.push(format!(
             "there are {} level-2 headings; they must be exactly \
-             `## Long threads` (only when long-thread IDs are assigned), \
              `## The day in brief`, `## Notable threads` and `## In brief`, \
              in that order and nothing else",
             h2.len(),
@@ -3279,7 +3183,7 @@ fn validate_digest(md: &str, mode: &DigestMode, ids: &[&str], day: &str) -> Vec<
     for (count, message) in [
         (
             outside,
-            "level-3 heading(s) sit outside `## Notable threads` and `## Long threads`",
+            "level-3 heading(s) sit outside `## Notable threads`",
         ),
         (
             h3.len() - unique.len(),
@@ -3296,7 +3200,7 @@ fn validate_digest(md: &str, mode: &DigestMode, ids: &[&str], day: &str) -> Vec<
         ),
         (
             numbered,
-            "numbered list item(s) inside `## Notable threads` or `## Long threads`; \
+            "numbered list item(s) inside `## Notable threads`; \
              write prose there",
         ),
         (
@@ -5165,7 +5069,6 @@ mod tests {
     #[test]
     fn test_selected_notable_roles_are_enforced() {
         let selection = TopicSelection {
-            long: Vec::new(),
             notable: vec!["T01".into(), "T02".into(), "T03".into()],
             brief: vec!["T04".into()],
         };
@@ -5776,7 +5679,7 @@ Prose about completing subcommands of the new history command.
             }
             let range = format!("{}-{} words", mode.min_words, mode.max_words);
             assert!(DAILY_DIGEST_AGENT.contains(&range));
-            assert!(output_contract(mode, &VALID_IDS, &[]).contains(&range));
+            assert!(output_contract(mode, &VALID_IDS).contains(&range));
         }
     }
 
@@ -7805,6 +7708,54 @@ Prose about completing subcommands of the new history command.
         assert!(ledgers[&dks[0]].day(days[2]).is_some());
     }
 
+    /// A long thread has a history whatever its rank: nothing limits the
+    /// number of threads that get one.
+    #[tokio::test]
+    async fn test_every_long_threads_history_is_attached() {
+        use crate::ai_backend::Backend;
+
+        let (mut blobs, days, dks) = daily_thread(4);
+        let mut packets = selection_packets(7);
+        for (index, packet) in packets.iter_mut().enumerate() {
+            packet.root_dk = dks[0].clone();
+            packet.activity = long_activity(30 - index, 1);
+        }
+        let mut ledgers = BTreeMap::new();
+
+        attach_history(
+            days[3],
+            &mut packets,
+            &mut ledgers,
+            "main",
+            &mut blobs,
+            &Backend::Mock { nth_word: 1 },
+        )
+        .await
+        .unwrap();
+
+        assert!(packets.iter().all(|packet| !packet.history.is_empty()));
+    }
+
+    /// The ranking is about today's news, so a long thread's history
+    /// stays out of its input.
+    #[tokio::test]
+    async fn test_the_ranking_does_not_see_a_long_threads_history() {
+        let mut packets = selection_packets(4);
+        packets[3].activity = long_activity(30, 1);
+        packets[3].history = vec!["[2026/09/30/08-00-00 by Alice] Alice posted v1.".to_string()];
+        let (server, backend, _) =
+            scripted_digest_backend(vec![valid_digest(&HUMAN_DIGEST_MODE, 0)], "").await;
+
+        generate_digest_mode(DIGEST_DAY, &HUMAN_DIGEST_MODE, &packets, &backend)
+            .await
+            .unwrap();
+
+        let requests = server.received_requests().await.unwrap();
+        let ranker = inputs_to(&requests, DAILY_SELECT_AGENT);
+        assert!(ranker[0].contains("TOPIC T04\n"));
+        assert!(!ranker[0].contains("EARLIER DEVELOPMENTS"));
+    }
+
     fn long_activity(replies: usize, messages_today: usize) -> Option<ThreadActivity> {
         Some(ThreadActivity {
             replies,
@@ -7812,24 +7763,6 @@ Prose about completing subcommands of the new history command.
             messages_today,
             days: 10,
         })
-    }
-
-    /// `valid_digest` with a `## Long threads` section ahead of the day
-    /// in brief.
-    fn digest_with_long_threads(ids: &[&str]) -> String {
-        let section: String = ids
-            .iter()
-            .map(|id| {
-                format!(
-                    "### [{id}] long discussion {id}\n\n\
-                     Prose about the long discussion {id}.\n\n"
-                )
-            })
-            .collect();
-        valid_digest(&HUMAN_DIGEST_MODE, 0).replace(
-            "## The day in brief",
-            &format!("## Long threads\n\n{section}## The day in brief"),
-        )
     }
 
     fn inputs_to(requests: &[wiremock::Request], system: &str) -> Vec<String> {
@@ -7844,142 +7777,79 @@ Prose about completing subcommands of the new history command.
     }
 
     #[test]
-    fn test_the_longest_threads_lead_and_three_topics_stay_for_the_ranking() {
-        let mut packets = selection_packets(12);
-        for (index, activity) in [
-            (1, long_activity(25, 1)),
-            (3, long_activity(40, 2)),
-            (5, long_activity(25, 9)),
-            (7, long_activity(3, 8)),
-            (9, long_activity(19, 7)),
-        ] {
-            packets[index].activity = activity;
-        }
-        // Longest first, then the busier day; T10 is not long.
-        assert_eq!(
-            long_tier(&packets, &HUMAN_DIGEST_MODE),
-            ["T04", "T06", "T02", "T08"],
+    fn test_a_digest_has_no_long_threads_section() {
+        let digest = valid_digest(&HUMAN_DIGEST_MODE, 0).replace(
+            "## The day in brief",
+            "## Long threads\n\n### [T04] long discussion\n\nProse.\n\n## The day in brief",
         );
-        let capped = DigestMode {
-            long_limit: 2,
-            ..HUMAN_DIGEST_MODE
-        };
-        assert_eq!(long_tier(&packets, &capped), ["T04", "T06"]);
 
-        let mut few = selection_packets(5);
-        for packet in &mut few {
-            packet.activity = long_activity(30, 1);
-        }
-        assert_eq!(long_tier(&few, &HUMAN_DIGEST_MODE), ["T01", "T02"]);
+        let issues = validate_digest(&digest, &HUMAN_DIGEST_MODE, &VALID_IDS, DIGEST_DAY);
+
+        assert!(
+            issues
+                .iter()
+                .any(|issue| issue.contains("level-2 headings")),
+            "{issues:?}"
+        );
+        assert!(
+            issues
+                .iter()
+                .all(|issue| !issue.contains("`## Long threads`")),
+            "{issues:?}"
+        );
     }
 
     #[test]
-    fn test_a_long_threads_section_is_bound_to_the_assigned_ids() {
-        let ids = ["T01", "T02", "T03", "T04", "T05", "T06"];
-        let selection = |long: &[&str]| TopicSelection {
-            long: long.iter().map(|id| id.to_string()).collect(),
-            notable: vec!["T01".into(), "T02".into(), "T03".into()],
+    fn test_notable_headings_are_bound_to_the_selected_ids() {
+        let selection = |notable: &[&str]| TopicSelection {
+            notable: notable.iter().map(|id| id.to_string()).collect(),
             brief: vec!["T04".into()],
         };
-        let digest = digest_with_long_threads(&["T06", "T05"]);
+        let digest = valid_digest(&HUMAN_DIGEST_MODE, 0);
 
-        // The section is part of a valid shape, and its headings are not
-        // counted as notable ones.
-        assert!(validate_digest(&digest, &HUMAN_DIGEST_MODE, &ids, DIGEST_DAY).is_empty());
-        assert_eq!(selection_issue(&digest, &selection(&["T05", "T06"])), None);
-        let fewer = digest.replace("### [T03] completion for git history", "Prose.");
-        let issues = validate_digest(&fewer, &HUMAN_DIGEST_MODE, &ids, DIGEST_DAY);
-        assert!(
-            issues
-                .iter()
-                .any(|issue| issue.contains("there are 2 level-3 headings"))
+        assert_eq!(
+            selection_issue(&digest, &selection(&["T01", "T02", "T03"])),
+            None
         );
-        let numbered = digest.replace("Prose about the long discussion T05.", "1. One.\n2. Two.");
-        let issues = validate_digest(&numbered, &HUMAN_DIGEST_MODE, &ids, DIGEST_DAY);
-        assert!(
-            issues
-                .iter()
-                .any(|issue| issue.contains("2 numbered list item(s)"))
-        );
-
-        // The headings must be exactly the assigned ones, under the section.
-        let issue = selection_issue(&digest, &selection(&["T05"])).unwrap();
-        assert!(issue.contains("these selected IDs: T05"), "{issue}");
-        let omitted = valid_digest(&HUMAN_DIGEST_MODE, 0);
-        let issue = selection_issue(&omitted, &selection(&["T05", "T06"])).unwrap();
-        assert!(issue.contains("long-thread headings"), "{issue}");
-        let issue = selection_issue(&digest, &selection(&[])).unwrap();
-        assert!(
-            issue.contains("no topic is assigned to `## Long threads`"),
-            "{issue}"
-        );
-        let bare = omitted.replace(
-            "## The day in brief",
-            "## Long threads\n\nNothing to report.\n\n## The day in brief",
-        );
-        let issue = selection_issue(&bare, &selection(&[])).unwrap();
-        assert!(issue.contains("no topic is assigned"), "{issue}");
+        let issue = selection_issue(&digest, &selection(&["T01", "T02"])).unwrap();
+        assert!(issue.contains("these selected IDs: T01, T02"), "{issue}");
     }
 
     #[tokio::test]
-    async fn test_long_threads_lead_the_digest_and_skip_the_ranking() {
-        let mut packets = selection_packets(6);
-        packets[4].activity = long_activity(30, 2);
-        packets[5].activity = long_activity(45, 1);
-        let draft = digest_with_long_threads(&["T06", "T05"]);
-        let (server, backend, _) = scripted_digest_backend(vec![draft.clone()], "").await;
+    async fn test_long_threads_are_ranked_with_the_others_and_carry_their_size() {
+        let mut packets = selection_packets(4);
+        packets[2].activity = long_activity(30, 2);
+        packets[3].activity = long_activity(45, 1);
+        let (server, backend, _) =
+            scripted_digest_backend(vec![valid_digest(&HUMAN_DIGEST_MODE, 0)], "").await;
 
         let result = generate_digest_mode(DIGEST_DAY, &HUMAN_DIGEST_MODE, &packets, &backend)
             .await
             .unwrap();
 
-        assert!(result.contains("## Long threads\n\n### long discussion T06"));
-        // The archive's counts are added by code, after the audit.
+        // The archive's counts are added by code, after the audit: under a
+        // notable heading and at the end of an in-brief bullet.
         assert!(result.contains(
-            "### long discussion T06\n\n\
+            "### completion for git history\n\n\
+             *Long thread: 30 replies so far from 3 participants over 10 days; \
+             2 messages that day.*\n\n"
+        ));
+        assert!(result.contains(
+            "- One remaining thread saw a small test fix. \
              *Long thread: 45 replies so far from 3 participants over 10 days; \
-             1 message that day.*\n\n"
+             1 message that day.*"
         ));
-        assert!(result.contains(
-            "*Long thread: 30 replies so far from 3 participants over 10 days; \
-             2 messages that day.*"
-        ));
+        assert!(!result.contains("## Long threads"));
         let requests = server.received_requests().await.unwrap();
         let audit = inputs_to(&requests, DAILY_DIGEST_AUDIT_AGENT);
         assert!(!audit.is_empty() && audit.iter().all(|input| !input.contains("Long thread")));
+        // Nothing assigns them: they are ranked like every other topic.
         let ranker = inputs_to(&requests, DAILY_SELECT_AGENT);
         assert_eq!(ranker.len(), 1);
-        assert!(ranker[0].contains("TOPIC T04\n"));
-        assert!(!ranker[0].contains("TOPIC T05\n") && !ranker[0].contains("TOPIC T06\n"));
+        assert!(ranker[0].contains("TOPIC T03\n") && ranker[0].contains("TOPIC T04\n"));
         let editor = inputs_to(&requests, DAILY_DIGEST_AGENT);
         assert_eq!(editor.len(), 1);
-        assert!(editor[0].contains("Use exactly these IDs for long-thread headings: T06, T05."));
-        assert!(editor[0].find("TOPIC T06").unwrap() < editor[0].find("TOPIC T01").unwrap());
-    }
-
-    #[tokio::test]
-    async fn test_a_digest_that_omits_its_long_threads_is_rejected() {
-        let mut packets = selection_packets(6);
-        packets[4].activity = long_activity(30, 2);
-        packets[5].activity = long_activity(45, 1);
-        let good = digest_with_long_threads(&["T06", "T05"]);
-        let (server, backend, writer_calls) =
-            scripted_digest_backend(vec![valid_digest(&HUMAN_DIGEST_MODE, 0), good.clone()], "")
-                .await;
-
-        let result = generate_digest_mode(DIGEST_DAY, &HUMAN_DIGEST_MODE, &packets, &backend)
-            .await
-            .unwrap();
-
-        assert!(result.contains("## Long threads\n\n### long discussion T06"));
-        assert_eq!(writer_calls.load(std::sync::atomic::Ordering::Relaxed), 2);
-        let editor = inputs_to(
-            &server.received_requests().await.unwrap(),
-            DAILY_DIGEST_AGENT,
-        );
-        assert!(editor[1].contains(
-            "long-thread headings under `## Long threads` must use exactly these selected IDs: T06, T05"
-        ));
+        assert!(!editor[0].contains("long-thread"));
     }
 
     #[test]
@@ -8059,25 +7929,20 @@ Prose right below the heading.
 
     #[tokio::test]
     async fn test_long_thread_notes_count_toward_the_word_window() {
-        let mut packets = selection_packets(6);
-        packets[4].activity = long_activity(30, 2);
-        packets[5].activity = long_activity(45, 1);
+        let mut packets = selection_packets(4);
+        packets[2].activity = long_activity(30, 2);
+        packets[3].activity = long_activity(45, 1);
         let notes: usize = packets
             .iter()
             .filter_map(|packet| long_thread_note(packet, &HUMAN_DIGEST_MODE))
             .map(|note| digest_word_count(&note))
             .sum();
-        let padded = |words: usize| {
-            let digest = digest_with_long_threads(&["T06", "T05"]);
-            let have = digest_word_count(&digest);
-            digest.replace(
-                "\n\n## In brief",
-                &format!(" {}\n\n## In brief", vec!["alpha"; words - have].join(" ")),
-            )
-        };
         let max = HUMAN_DIGEST_MODE.max_words;
-        let (_server, backend, writer_calls) =
-            scripted_digest_backend(vec![padded(max - notes + 1), padded(max - notes)], "").await;
+        let drafts = vec![
+            valid_digest(&HUMAN_DIGEST_MODE, max - notes + 1),
+            valid_digest(&HUMAN_DIGEST_MODE, max - notes),
+        ];
+        let (_server, backend, writer_calls) = scripted_digest_backend(drafts, "").await;
 
         let result = generate_digest_mode(DIGEST_DAY, &HUMAN_DIGEST_MODE, &packets, &backend)
             .await
@@ -8090,12 +7955,12 @@ Prose right below the heading.
 
     #[tokio::test]
     async fn test_a_long_threads_history_reaches_the_editor_and_the_audit() {
-        let mut packets = selection_packets(6);
-        packets[4].activity = long_activity(30, 2);
-        packets[5].activity = long_activity(45, 1);
-        packets[5].history = vec!["[2026/09/30/08-00-00 by Alice] Alice posted v1.".to_string()];
-        let draft = digest_with_long_threads(&["T06", "T05"]);
-        let (server, backend, _) = scripted_digest_backend(vec![draft], "").await;
+        let mut packets = selection_packets(4);
+        packets[2].activity = long_activity(30, 2);
+        packets[3].activity = long_activity(45, 1);
+        packets[3].history = vec!["[2026/09/30/08-00-00 by Alice] Alice posted v1.".to_string()];
+        let (server, backend, _) =
+            scripted_digest_backend(vec![valid_digest(&HUMAN_DIGEST_MODE, 0)], "").await;
 
         generate_digest_mode(DIGEST_DAY, &HUMAN_DIGEST_MODE, &packets, &backend)
             .await
@@ -8103,11 +7968,11 @@ Prose right below the heading.
 
         let requests = server.received_requests().await.unwrap();
         let editor = &inputs_to(&requests, DAILY_DIGEST_AGENT)[0];
-        let history = editor.find("EARLIER DEVELOPMENTS FOR T06").unwrap();
-        let deltas = editor.find("TODAY'S VERIFIED DELTAS FOR T06").unwrap();
+        let history = editor.find("EARLIER DEVELOPMENTS FOR T04").unwrap();
+        let deltas = editor.find("TODAY'S VERIFIED DELTAS FOR T04").unwrap();
         assert!(history < deltas, "the history comes before today's deltas");
         assert!(editor.contains("Alice posted v1."));
-        assert!(!editor.contains("EARLIER DEVELOPMENTS FOR T05"));
+        assert!(!editor.contains("EARLIER DEVELOPMENTS FOR T03"));
         let audits = inputs_to(&requests, DAILY_DIGEST_AUDIT_AGENT);
         let audit_of = |id: &str| {
             audits
@@ -8115,7 +7980,7 @@ Prose right below the heading.
                 .find(|input| input.contains(&format!("AUDIT LOCATION: {id}")))
                 .unwrap()
         };
-        assert!(audit_of("T06").contains("EARLIER DEVELOPMENTS FOR T06"));
-        assert!(!audit_of("T05").contains("EARLIER DEVELOPMENTS"));
+        assert!(audit_of("T04").contains("EARLIER DEVELOPMENTS FOR T04"));
+        assert!(!audit_of("T03").contains("EARLIER DEVELOPMENTS"));
     }
 }

@@ -118,22 +118,18 @@ and hierarchical digest generation:
   struct, computes the starting point via auto-resume from the
   latest digest commit, and delegates to the library
 
-Daily digests lead with a `## Long threads` section.  Code picks up to
-five long threads with a noteworthy update that day, longest first, and
-the editor writes one subsection for each.  Code adds a line under the
-heading of every long thread (or at the end of its in-brief bullet)
-that states its size from the archive; the editor never writes it, and
-its words count toward the digest's word window.  The items of the
-leading long threads also see the thread's recent earlier developments
+A daily digest ranks a long thread like any other topic.  Wherever it
+lands, code adds a line under its heading (or at the end of its in-brief
+bullet) that states its size from the archive; the editor never writes
+it, and its words count toward the digest's word window.  The items of
+every long thread also see the thread's recent earlier developments
 from its ledger, which are evidence for the audit but never today's
-news.  Weekly and monthly digests lead with their long threads too, at
-most eight and ten: the editor merges a thread's days into one
-subsection and copies the count line of the sub-period digest with the
-most replies, leaving out the single-day count after the semicolon.
-Code rejects a draft whose count lines are not such copies, whose
-leading section is missing or superfluous, or that has more threads than
-the limit, and asks once more; a second failing draft is published
-without the count lines that are not copies.
+news.  Weekly and monthly digests carry the same line on the item of a
+long thread: the editor copies the line of the sub-period digest with
+the most replies, leaving out the single-day count after the semicolon.
+Code rejects a draft with a line that is not such a copy or with a
+`## Long threads` section, and asks once more; a second failing draft is
+published without the lines that are not copies.
 
 `scripts/daily-digest.sh` runs the pipeline end to end; it replaces the
 hourly "Daily digest" GitHub workflow of the lore-git-md repository,
