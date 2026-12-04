@@ -167,7 +167,11 @@ cycle at its first push.
 
 - `--once` runs a single cycle.  The loop runs each cycle as a process
   of its own, because the shell ignores `set -e` in a function that is
-  called like `cycle || ...`.
+  called like `cycle || ...`.  A cycle takes a lock first, the directory
+  `daily-digest.lock` of the work directory with the process ID of its
+  owner, so that two cycles do not fight over the repositories and pay
+  for the same model requests twice; the lock of a process that is gone,
+  or one older than six hours, is taken over.
 - `--start-in-tmux` runs the script in a new, detached window named
   `daily-digest` of the tmux session, unless such a window with a live
   pane exists, and fails if there is no tmux session.  The window gets

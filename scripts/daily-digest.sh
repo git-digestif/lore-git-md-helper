@@ -22,7 +22,8 @@
 # ~/.lore-git-md-endpoint, and `az login` must have been run: the Azure access
 # tokens come from the Azure CLI, not from an API key.  Nothing waits for a
 # person to answer: Git and the Git Credential Manager fail instead of
-# asking for a credential.
+# asking for a credential.  Only one cycle runs at a time: the directory
+# daily-digest.lock of the work directory is the lock.
 
 set -eu
 
@@ -40,6 +41,7 @@ source_url=https://lore.kernel.org/git/1
 target_url=https://github.com/git-digestif/lore-git-md.git
 task_name=lore-git-md-daily-digest
 window_name=daily-digest
+lock_dir=$work_dir/daily-digest.lock
 
 # Nobody is there to answer a prompt when this runs from a scheduled task or a
 # tmux window, and a credential dialog that nobody sees stalls the cycle at its
@@ -53,6 +55,27 @@ die () {
 
 target_git () {
 	git --git-dir="$target_repo" "$@"
+}
+
+# Let only one cycle run at a time: two would fight over the repositories and
+# pay for the same model requests twice.  The lock is a directory holding the
+# process ID of its owner.  The lock of a process that is gone (a reboot, a
+# kill) is taken over, and so is one that is older than any cycle can take.
+take_lock () {
+	if ! mkdir "$lock_dir" 2>/dev/null
+	then
+		owner=$(cat "$lock_dir/pid" 2>/dev/null || :)
+		if test -n "$owner" && kill -0 "$owner" 2>/dev/null &&
+			test -z "$(find "$lock_dir" -maxdepth 0 -mmin +360)"
+		then
+			die "Another cycle is running: process $owner holds $lock_dir"
+		fi
+		echo "Taking over the stale lock $lock_dir" >&2
+		rm -rf "$lock_dir"
+		mkdir "$lock_dir" || die "Could not take the lock $lock_dir"
+	fi
+	echo $$ >"$lock_dir/pid"
+	trap 'rm -rf "$lock_dir"' EXIT
 }
 
 # Unless AZURE_OPENAI_ENDPOINT is non-empty, take it from the first line of
@@ -264,7 +287,7 @@ run_forever () {
 
 case "${1-}" in
 '') run_forever ;;
---once) cycle ;;
+--once) take_lock; cycle ;;
 --register-task) register_task ;;
 --start-in-tmux) start_in_tmux ;;
 *) die "Usage: $0 [--once | --register-task | --start-in-tmux]" ;;
