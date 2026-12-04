@@ -178,6 +178,15 @@ cycle at its first push.
   moved to `daily-digest.log.1` when it grows past 10 MB.  The endpoint of
   Azure OpenAI is replaced by `<endpoint>` in what the cycle prints, on the
   terminal and in the log, as an error message may quote it.
+- `--check` tries what a cycle needs and prints `ok:` or `FAIL:` for
+  each thing: the endpoint (set and an https URL, never printed), the
+  helper (downloaded if it is not here yet, the only change it makes; a
+  download that fails ends the check with its error), that both origins
+  can be read, that the corpus can be pushed to (a dry run; skipped
+  before the corpus is cloned), and that the model answers a tiny
+  request with the Azure CLI token.  It exits 1 if any of them fails, so
+  that a wrong endpoint or login, or a credential that Git would have
+  asked for, shows before a cycle runs into it.
 - `--status` is read-only, and does not even create the work directory:
   it says whether a cycle is running (and since when), how many commits
   of the corpus are not pushed yet, the newest commits of the corpus, and

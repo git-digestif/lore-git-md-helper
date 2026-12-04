@@ -4,15 +4,19 @@
 # lore-git-md corpus, then summarize them and write the digests, as the
 # retired "Daily digest" GitHub workflow did.
 #
-# Usage: daily-digest.sh [--once | --status | --register-task | --start-in-tmux]
+# Usage: daily-digest.sh [--once | --check | --status | --register-task |
+#                         --start-in-tmux]
 #
 # Without an option, the script runs one cycle after the other, forever; a
 # cycle starts at least an hour after the previous one did.  --once runs a
-# single cycle.  --status shows whether a cycle is running, how the cycles
-# ended last, and what the corpus has that is not pushed yet, and changes
-# nothing.  --start-in-tmux runs the script in a new window of the tmux
-# session, unless it runs in one already.  --register-task registers a
-# Windows scheduled task that does that every hour.
+# single cycle.  --check tries what a cycle needs (the endpoint, the helper,
+# both origins, a push, the model) and says what does not work, so that a
+# problem shows before a cycle runs into it; it changes nothing but
+# downloads the helper if it is not here yet.  --status shows whether a cycle
+# is running, how the cycles ended last, and what the corpus has that is not
+# pushed yet, and changes nothing.  --start-in-tmux runs the script in a new
+# window of the tmux session, unless it runs in one already.  --register-task
+# registers a Windows scheduled task that does that every hour.
 #
 # LORE_GIT_MD_WORK_DIR names the work directory (default: the current
 # directory), which is created if missing and which the script changes into.
@@ -347,6 +351,73 @@ show_status () {
 	fi
 }
 
+# Check what a cycle needs, so that a wrong endpoint, a missing login or a
+# credential that Git would ask for shows before a cycle runs into it.
+# Nothing is changed, except that the helper is downloaded if it is not here
+# yet.  The endpoint is never printed.
+check_setup () {
+	failed=0
+	ok () { echo "ok: $*"; }
+	fail () { echo "FAIL: $*"; failed=$((failed + 1)); }
+
+	if ! err=$(read_endpoint 2>&1)
+	then
+		fail "$err"
+	else
+		read_endpoint
+		case ${AZURE_OPENAI_ENDPOINT-} in
+		https://?*) ok "The endpoint of Azure OpenAI is set" ;;
+		'') fail "There is no endpoint: set AZURE_OPENAI_ENDPOINT or put it on the first line of ~/.lore-git-md-endpoint" ;;
+		*) fail "The endpoint of Azure OpenAI is not an https URL" ;;
+		esac
+	fi
+
+	# A helper that cannot be installed ends the check with the error of the
+	# command that failed.
+	install_helper
+	ok "The helper is here: ${cache_dir##*/}/$name"
+
+	for url in $source_url $target_url
+	do
+		if err=$(git ls-remote --exit-code "$url" HEAD 2>&1)
+		then
+			ok "$url can be read"
+		else
+			fail "$url cannot be read: $err"
+		fi
+	done
+
+	if ! test -d "$target_repo"
+	then
+		echo "skipped: There is no clone of the corpus yet, so no push to try"
+	elif err=$(target_git push --dry-run origin refs/heads/main 2>&1)
+	then
+		ok "The corpus can be pushed to"
+	else
+		fail "The corpus cannot be pushed to: $err"
+	fi
+
+	if test -n "${AZURE_OPENAI_ENDPOINT-}"
+	then
+		if reply=$(test-prompt --azure-openai --azure-cli-token \
+			'Reply with the single word ok.' 2>&1)
+		then
+			ok "The model answered a tiny request: ${reply##*$'\n'}"
+		else
+			fail "The model did not answer a tiny request:" \
+				"${reply//"$AZURE_OPENAI_ENDPOINT"/<endpoint>}"
+		fi
+	fi
+
+	if test $failed -eq 0
+	then
+		echo "All checks passed"
+	else
+		echo "$failed check(s) failed"
+		return 1
+	fi
+}
+
 # Run one cycle after the other.  A cycle that fails is reported, and the
 # next one starts when it is due.  Every cycle is a process of its own:
 # the shell ignores `set -e` in a function that is called like
@@ -369,8 +440,9 @@ run_forever () {
 case "${1-}" in
 '') run_forever ;;
 --once) run_once ;;
+--check) check_setup ;;
 --status) show_status ;;
 --register-task) register_task ;;
 --start-in-tmux) start_in_tmux ;;
-*) die "Usage: $0 [--once | --status | --register-task | --start-in-tmux]" ;;
+*) die "Usage: $0 [--once | --check | --status | --register-task | --start-in-tmux]" ;;
 esac
