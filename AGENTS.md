@@ -159,11 +159,43 @@ never shallow; `lore-git-md.git`, the corpus, cloned with
 `--filter=blob:none`; and `helper/`, with one directory of executables
 per release.  Without an option, the script runs cycles forever, each
 starting at least an hour after the previous one did; a failed cycle is
-reported and the next one still follows.
+reported and the next one still follows.  Nothing waits for a person to
+answer: Git and the Git Credential Manager are told to fail instead of
+asking for a credential (`GIT_TERMINAL_PROMPT=0`, `GCM_INTERACTIVE=false`
+and `GIT_ASKPASS=false`), because a prompt that nobody sees stalls a
+cycle at its first push.
 
 - `--once` runs a single cycle.  The loop runs each cycle as a process
   of its own, because the shell ignores `set -e` in a function that is
-  called like `cycle || ...`.
+  called like `cycle || ...`.  A cycle takes a lock first, the directory
+  `daily-digest.lock` of the work directory with the process ID of its
+  owner, so that two cycles do not fight over the repositories and pay
+  for the same model requests twice; the lock of a process that is gone,
+  or one older than six hours, is taken over.  The cycle appends to
+  `daily-digest.log` in the work directory: when it started, everything
+  it prints with the time in UTC in front of every line (the terminal
+  gets the lines without it), and the status it ended with.  The log is
+  moved to `daily-digest.log.1` when it grows past 10 MB.  The endpoint of
+  Azure OpenAI is replaced by `<endpoint>` in what the cycle prints, on the
+  terminal and in the log, as an error message may quote it.
+- `--debug` (which has to come first, and goes on to the cycles of the
+  loop and the tmux window) traces what the script does with `set -x`,
+  leaving out the endpoint, and has `digestive` keep the prompts and
+  answers of its daily digests in `trace/<time>/` of the work directory
+  (`DIGESTIVE_TRACE_DIR`), with backtraces for panics.
+- `--check` tries what a cycle needs and prints `ok:` or `FAIL:` for
+  each thing: the endpoint (set and an https URL, never printed), the
+  helper (downloaded if it is not here yet, the only change it makes; a
+  download that fails ends the check with its error), that both origins
+  can be read, that the corpus can be pushed to (a dry run; skipped
+  before the corpus is cloned), and that the model answers a tiny
+  request with the Azure CLI token.  It exits 1 if any of them fails, so
+  that a wrong endpoint or login, or a credential that Git would have
+  asked for, shows before a cycle runs into it.
+- `--status` is read-only, and does not even create the work directory:
+  it says whether a cycle is running (and since when), how many commits
+  of the corpus are not pushed yet, the newest commits of the corpus, and
+  the end of the log, which shows how the last cycle ended.
 - `--start-in-tmux` runs the script in a new, detached window named
   `daily-digest` of the tmux session, unless such a window with a live
   pane exists, and fails if there is no tmux session.  The window gets
@@ -338,8 +370,9 @@ rewrite that could have changed file contents.
 - `prompts/git-daily-digest.md` — daily digest prompt
 - `prompts/git-periodic-digest.md` — weekly/monthly digest prompt
 - `scripts/daily-digest.sh` — runs cycles of `update-lore-git-md` and
-  `digestive`: clones, downloads the helper, fetches, pushes; options for
-  tmux and a Windows scheduled task
+  `digestive`: clones, downloads the helper, fetches, pushes; a log, a
+  lock, `--check`, `--status` and `--debug` for finding out what went
+  wrong; options for tmux and a Windows scheduled task
 - `Cargo.toml` — dependencies and project metadata
 - `build.rs` — embeds a manifest that asks for no elevation in the Windows
   executables; without one, Windows takes `update-lore-git-md.exe` for an
