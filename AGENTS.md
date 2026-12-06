@@ -131,6 +131,16 @@ Code rejects a draft with a line that is not such a copy or with a
 `## Long threads` section, and asks once more; a second failing draft is
 published without the lines that are not copies.
 
+Every item of a daily digest is shown to the editor of a weekly or monthly
+digest with an ID such as `[D1117.3]` (the month and day, and the
+item's position), and the editor begins every item of its digest with the
+IDs of the daily items it condenses, such as `[D1117.3 D1119.1]`.  Code
+rejects a draft with an item whose tag is missing, malformed or names no
+daily item, or whose sections are not `## The period in brief`,
+`## Key developments` and `## In brief`, each at most once and in this
+order; it asks once more, and a second failing draft is an error.  The
+tags are removed before the digest is published.
+
 `scripts/daily-digest.sh` runs the pipeline end to end; it replaces the
 hourly "Daily digest" GitHub workflow of the lore-git-md repository,
 which no longer runs on a schedule.  One cycle clones whichever of the

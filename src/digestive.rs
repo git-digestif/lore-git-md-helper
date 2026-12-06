@@ -7235,16 +7235,16 @@ Prose about completing subcommands of the new history command.
         fi.finish().unwrap();
     }
 
-    /// A backend that answers every request with "A digest.", and the
-    /// server that records the requests.
-    async fn recording_backend() -> (wiremock::MockServer, Backend) {
+    /// A backend that answers every request with `reply`, and the server that
+    /// records the requests.
+    async fn recording_backend(reply: &str) -> (wiremock::MockServer, Backend) {
         use wiremock::matchers::method;
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "choices": [{"message": {"role": "assistant", "content": "A digest."}}]
+                "choices": [{"message": {"role": "assistant", "content": reply}}]
             })))
             .mount(&server)
             .await;
@@ -7280,13 +7280,20 @@ Prose about completing subcommands of the new history command.
             git_ref,
             &[
                 ("2025/01/05/digest.human.md", "Digest of the Sunday before."),
-                ("2025/01/06/digest.human.md", "Digest of the Monday."),
+                (
+                    "2025/01/06/digest.human.md",
+                    "### Monday topic\n\nDigest of the Monday.\n",
+                ),
                 ("2025/01/08/digest.ai.md", "AI digest of the Wednesday."),
-                ("2025/01/12/digest.human.md", "Digest of the Sunday."),
+                (
+                    "2025/01/12/digest.human.md",
+                    "### Sunday topic\n\nDigest of the Sunday.\n",
+                ),
                 ("2025/01/13/digest.human.md", "Digest of the Monday after."),
             ],
         );
-        let (server, backend) = recording_backend().await;
+        let (server, backend) =
+            recording_backend("## Key developments\n\n### [D0106.1] A topic\n\nA digest.\n").await;
 
         redo_weekly(repo, git_ref, "2025/01/12", &backend)
             .await
@@ -7322,7 +7329,7 @@ Prose about completing subcommands of the new history command.
         let repo = dir.path().to_str().unwrap();
         let git_ref = "refs/heads/main";
         seed_files(repo, git_ref, &[("2025/01/06/digest.human.md", "Digest.")]);
-        let (server, backend) = recording_backend().await;
+        let (server, backend) = recording_backend("A digest.").await;
 
         let error = redo_weekly(repo, git_ref, "2025/01/08", &backend)
             .await
@@ -7345,14 +7352,24 @@ Prose about completing subcommands of the new history command.
             git_ref,
             &[
                 ("2024/12/31/digest.human.md", "Day before the month."),
-                ("2025/01/01/digest.human.md", "First day."),
+                (
+                    "2025/01/01/digest.human.md",
+                    "### First topic\n\nFirst day.\n",
+                ),
                 ("2025/01/15/digest.ai.md", "AI digest of a day."),
-                ("2025/01/15/digest.human.md", "Day in the middle."),
-                ("2025/01/31/digest.human.md", "Last day."),
+                (
+                    "2025/01/15/digest.human.md",
+                    "### Middle topic\n\nDay in the middle.\n",
+                ),
+                (
+                    "2025/01/31/digest.human.md",
+                    "### Last topic\n\nLast day.\n",
+                ),
                 ("2025/02/01/digest.human.md", "Day after the month."),
             ],
         );
-        let (server, backend) = recording_backend().await;
+        let (server, backend) =
+            recording_backend("## Key developments\n\n### [D0101.1] A topic\n\nA digest.\n").await;
 
         redo_monthly(repo, git_ref, "2025/01", &backend)
             .await
@@ -7362,9 +7379,11 @@ Prose about completing subcommands of the new history command.
         assert_eq!(asked.len(), 2, "one request for each mode");
         for message in &asked {
             assert!(message.contains("Sub-period digests: 3"));
-            assert!(message.contains("Date: 2025/01/01\n\nFirst day."));
+            assert!(
+                message.contains("Date: 2025/01/01\n\n### [D0101.1] First topic\n\nFirst day.")
+            );
             assert!(message.contains("Day in the middle."));
-            assert!(message.contains("Date: 2025/01/31\n\nLast day."));
+            assert!(message.contains("Date: 2025/01/31\n\n### [D0131.1] Last topic\n\nLast day."));
             assert!(!message.contains("before the month"));
             assert!(!message.contains("after the month"));
             assert!(!message.contains("AI digest"));
@@ -7389,7 +7408,7 @@ Prose about completing subcommands of the new history command.
         let repo = dir.path().to_str().unwrap();
         let git_ref = "refs/heads/main";
         seed_files(repo, git_ref, &[("2025/01/05/digest.human.md", "Day.")]);
-        let (server, backend) = recording_backend().await;
+        let (server, backend) = recording_backend("A digest.").await;
 
         for month in ["2025/13", "2025/01/05", "2025/1"] {
             let error = redo_monthly(repo, git_ref, month, &backend)
