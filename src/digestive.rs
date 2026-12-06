@@ -2611,8 +2611,16 @@ async fn audit_digest(
             .collect::<Vec<_>>()
             .join("\n");
         if approved.get(id) != Some(&text) {
-            let findings =
-                audit_section(id, &packet.evidence(), section, backend, trace_label).await?;
+            let findings = audit_section(
+                DAILY_DIGEST_AUDIT_AGENT,
+                "daily digest",
+                id,
+                &packet.evidence(),
+                &section.lines,
+                backend,
+                trace_label,
+            )
+            .await?;
             if !findings.is_empty() {
                 issues.extend(findings);
                 if issues.len() >= MAX_ISSUES {
@@ -2629,20 +2637,33 @@ async fn audit_digest(
         return Ok(issues);
     }
     if let Some(overview) = sections.iter().find(|section| section.topic_id.is_none()) {
-        return audit_section("T00", &verified, overview, backend, trace_label).await;
+        return audit_section(
+            DAILY_DIGEST_AUDIT_AGENT,
+            "daily digest",
+            "T00",
+            &verified,
+            &overview.lines,
+            backend,
+            trace_label,
+        )
+        .await;
     }
     Ok(Vec::new())
 }
 
+/// Audit `lines`, an excerpt of a draft with its line numbers, against
+/// `evidence`, as the auditor `agent` instructs.  `what` names the kind of
+/// digest in error messages.
 async fn audit_section(
+    agent: &str,
+    what: &str,
     location: &str,
     evidence: &str,
-    section: &AuditSection<'_>,
+    lines: &[(usize, &str)],
     backend: &Backend,
     trace_label: &str,
 ) -> Result<Vec<String>> {
-    let numbered = section
-        .lines
+    let numbered = lines
         .iter()
         .filter(|(_, line)| !line.trim().is_empty())
         .map(|(line_number, line)| format!("L{line_number:04} {line}"))
@@ -2658,11 +2679,11 @@ async fn audit_section(
         let prompt = format!("{base}{correction}");
         trace_digest_attempt(&label, attempt, "input.txt", &prompt)?;
         let verdict = backend
-            .chat_audit(DAILY_DIGEST_AUDIT_AGENT, &prompt, Some(0.0))
+            .chat_audit(agent, &prompt, Some(0.0))
             .await
-            .with_context(|| format!("daily digest factual audit failed for {location}"))?;
+            .with_context(|| format!("{what} factual audit failed for {location}"))?;
         trace_digest_attempt(&label, attempt, "output.txt", &verdict)?;
-        match parse_audit_verdict(&verdict, location, &section.lines) {
+        match parse_audit_verdict(&verdict, location, lines) {
             Ok(issues) => return Ok(issues),
             Err(err) if attempt == 1 => {
                 eprintln!("[digestive] factual auditor response rejected: {err:#}");
