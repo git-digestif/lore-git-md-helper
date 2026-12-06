@@ -12,7 +12,7 @@ use std::sync::OnceLock;
 use anyhow::{Context, Result};
 use regex::Regex;
 
-use crate::ai_backend::{self, Backend};
+use crate::ai_backend::{self, Backend, is_mock};
 use crate::audit::{MAX_ISSUES, audit_section};
 use crate::cached_reader::CachedReader;
 use crate::cat_file::{BlobRead, CatFile};
@@ -2695,18 +2695,6 @@ fn correction_block(issues: &[String]) -> String {
              rejected draft is not shown to you and none of its shape may be \
              reused. Satisfy every point of the FINAL OUTPUT CONTRACT above.",
     )
-}
-
-/// The deterministic test mock can emit neither extractor syntax nor a
-/// contract-conforming digest; pipeline tests exercise plumbing only.
-#[cfg(test)]
-fn is_mock(backend: &Backend) -> bool {
-    matches!(backend, Backend::Mock { .. })
-}
-
-#[cfg(not(test))]
-fn is_mock(_backend: &Backend) -> bool {
-    false
 }
 
 /// Split a leading `[TNN]` provenance tag off a heading's or bullet's

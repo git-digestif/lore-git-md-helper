@@ -248,6 +248,18 @@ pub enum Backend {
     MockContentFilter,
 }
 
+/// The deterministic test mock can emit neither extractor syntax nor a
+/// contract-conforming digest; pipeline tests exercise plumbing only.
+#[cfg(test)]
+pub(crate) fn is_mock(backend: &Backend) -> bool {
+    matches!(backend, Backend::Mock { .. })
+}
+
+#[cfg(not(test))]
+pub(crate) fn is_mock(_backend: &Backend) -> bool {
+    false
+}
+
 impl Backend {
     /// Build an Api backend from environment variables.
     ///
