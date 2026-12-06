@@ -344,6 +344,10 @@ rewrite that could have changed file contents.
   `Digestive` struct, email summarization, daily digest generation
 - `src/periodic_digest.rs` — weekly and monthly digest generation from
   sub-period digests, with cache-aware collection
+- `src/audit.rs` — the factual audit of daily, weekly and monthly digests:
+  an auditor model checks an excerpt of a draft against its evidence
+- `src/trace.rs` — keeps the prompts and answers of the model calls that
+  write digests (`DIGESTIVE_TRACE_DIR`)
 - `src/summarize.rs` — per-email summarization (four AI calls per email)
 - `src/thread_activity.rs` — thread size counts and the long-thread
   thresholds
