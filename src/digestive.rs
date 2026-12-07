@@ -7235,17 +7235,28 @@ Prose about completing subcommands of the new history command.
         fi.finish().unwrap();
     }
 
-    /// A backend that answers every request with `reply`, and the server that
+    /// A backend whose editor answers every request for a digest with
+    /// `reply` and whose auditor finds nothing wrong, and the server that
     /// records the requests.
     async fn recording_backend(reply: &str) -> (wiremock::MockServer, Backend) {
         use wiremock::matchers::method;
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
         let server = MockServer::start().await;
+        let reply = reply.to_string();
         Mock::given(method("POST"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "choices": [{"message": {"role": "assistant", "content": reply}}]
-            })))
+            .respond_with(move |request: &wiremock::Request| {
+                let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                let user = body["messages"][1]["content"].as_str().unwrap();
+                let content = if user.contains("AUDIT LOCATION:") {
+                    "OK"
+                } else {
+                    reply.as_str()
+                };
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "choices": [{"message": {"role": "assistant", "content": content}}]
+                }))
+            })
             .mount(&server)
             .await;
         let backend = Backend::Api {
@@ -7300,8 +7311,12 @@ Prose about completing subcommands of the new history command.
             .unwrap();
 
         let asked = user_messages(&server).await;
-        assert_eq!(asked.len(), 2, "one request for each mode");
-        for message in &asked {
+        let drafts: Vec<_> = asked
+            .iter()
+            .filter(|message| !message.contains("AUDIT LOCATION:"))
+            .collect();
+        assert_eq!(drafts.len(), 2, "one request for each mode");
+        for message in drafts {
             assert!(message.contains("Sub-period digests: 2"));
             assert!(message.contains("Digest of the Monday."));
             assert!(message.contains("Digest of the Sunday."));
@@ -7376,8 +7391,12 @@ Prose about completing subcommands of the new history command.
             .unwrap();
 
         let asked = user_messages(&server).await;
-        assert_eq!(asked.len(), 2, "one request for each mode");
-        for message in &asked {
+        let drafts: Vec<_> = asked
+            .iter()
+            .filter(|message| !message.contains("AUDIT LOCATION:"))
+            .collect();
+        assert_eq!(drafts.len(), 2, "one request for each mode");
+        for message in drafts {
             assert!(message.contains("Sub-period digests: 3"));
             assert!(
                 message.contains("Date: 2025/01/01\n\n### [D0101.1] First topic\n\nFirst day.")

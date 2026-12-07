@@ -138,8 +138,10 @@ IDs of the daily items it condenses, such as `[D1117.3 D1119.1]`.  Code
 rejects a draft with an item whose tag is missing, malformed or names no
 daily item, or whose sections are not `## The period in brief`,
 `## Key developments` and `## In brief`, each at most once and in this
-order; it asks once more, and a second failing draft is an error.  The
-tags are removed before the digest is published.
+order; it asks once more, and a second failing draft is an error.  A
+draft that passes is audited: each item is compared with the daily items
+it cites, and the opening overview with the items; a draft with findings
+is an error, too.  The tags are removed before the digest is published.
 
 `scripts/daily-digest.sh` runs the pipeline end to end; it replaces the
 hourly "Daily digest" GitHub workflow of the lore-git-md repository,
@@ -191,7 +193,8 @@ cycle at its first push.
 - `--debug` (which has to come first, and goes on to the cycles of the
   loop and the tmux window) traces what the script does with `set -x`,
   leaving out the endpoint, and has `digestive` keep the prompts and
-  answers of its daily digests in `trace/<time>/` of the work directory
+  answers of its daily digests, and the draft and audits of its weekly
+  and monthly ones, in `trace/<time>/` of the work directory
   (`DIGESTIVE_TRACE_DIR`), with backtraces for panics.
 - `--check` tries what a cycle needs and prints `ok:` or `FAIL:` for
   each thing: the endpoint (set and an https URL, never printed), the
@@ -230,6 +233,8 @@ Prompt files in `prompts/` define the AI agent behavior:
 - `git-daily-digest.md`: daily digest with thread-delta approach
 - `git-periodic-digest.md`: weekly/monthly digest with inventory-
   first editorial workflow and include-all-topics guidance
+- `git-periodic-digest-audit.md`: factual audit of one item of a
+  weekly/monthly digest against the daily items it cites
 
 ## Technology
 
@@ -383,6 +388,8 @@ rewrite that could have changed file contents.
 - `prompts/git-project-context.md` — shared project context
 - `prompts/git-daily-digest.md` — daily digest prompt
 - `prompts/git-periodic-digest.md` — weekly/monthly digest prompt
+- `prompts/git-periodic-digest-audit.md` — weekly/monthly digest audit
+  prompt
 - `scripts/daily-digest.sh` — runs cycles of `update-lore-git-md` and
   `digestive`: clones, downloads the helper, fetches, pushes; a log, a
   lock, `--check`, `--status` and `--debug` for finding out what went

@@ -12,7 +12,7 @@ pub(crate) fn trace_digest_attempt(
         return Ok(());
     };
     let dir = std::path::Path::new(&dir);
-    std::fs::create_dir_all(dir).context("create daily digest trace directory")?;
+    std::fs::create_dir_all(dir).context("create digest trace directory")?;
     std::fs::write(dir.join(format!("{label}-{attempt}-{suffix}")), content)
-        .context("write daily digest trace")
+        .context("write digest trace")
 }

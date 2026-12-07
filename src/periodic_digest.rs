@@ -1,16 +1,20 @@
 //! Periodic (weekly/monthly) digest generation from daily digests.
 
 use std::collections::HashSet;
+use std::ops::Range;
 use std::sync::OnceLock;
 
 use anyhow::{Context, Result};
 use regex::Regex;
 
 use crate::ai_backend::{Backend, is_mock};
-use crate::audit::MAX_ISSUES;
+use crate::audit::{MAX_ISSUES, audit_section};
 use crate::summarize::normalize_headings;
+use crate::trace::trace_digest_attempt;
 
 const PERIODIC_DIGEST_AGENT: &str = include_str!("../prompts/git-periodic-digest.md");
+
+const PERIODIC_DIGEST_AUDIT_AGENT: &str = include_str!("../prompts/git-periodic-digest-audit.md");
 
 const PROJECT_CONTEXT: &str = include_str!("../prompts/git-project-context.md");
 
@@ -70,41 +74,60 @@ fn item_id(label: &str, number: usize) -> String {
     format!("D{}.{number}", day_code(label))
 }
 
-/// Where the items of a daily digest start: the index of the line and the
-/// length of its marker, for every `###` heading and every bullet of
-/// `## In brief`.
-fn daily_item_starts(md: &str) -> Vec<(usize, usize)> {
-    let mut starts = Vec::new();
+/// Where an item of a daily digest sits in it.
+struct ItemSpan {
+    /// The index of its first line.
+    first: usize,
+    /// The length of the marker that its first line begins with: `### ` or
+    /// `- `.
+    marker: usize,
+    /// The index after its last line: the first line of the next item or
+    /// section.
+    end: usize,
+}
+
+/// The items of a daily digest: every `###` heading and every bullet of
+/// `## In brief`, with the lines that follow it.
+fn daily_item_spans(md: &str) -> Vec<ItemSpan> {
+    let mut spans: Vec<ItemSpan> = Vec::new();
+    let mut open = false;
     let mut in_brief = false;
     let mut fenced = false;
     for (index, line) in md.lines().enumerate() {
-        if line.trim_start().starts_with("```") {
-            fenced = !fenced;
-            continue;
+        let fence = line.trim_start().starts_with("```");
+        if !fence && !fenced {
+            if let Some(heading) = line.strip_prefix("## ") {
+                open = false;
+                in_brief = heading_key(heading) == "in brief";
+            } else if line.starts_with("# ") {
+                open = false;
+            } else if line.starts_with("### ") || (in_brief && line.starts_with("- ")) {
+                let marker = if line.starts_with("### ") { 4 } else { 2 };
+                spans.push(ItemSpan {
+                    first: index,
+                    marker,
+                    end: index,
+                });
+                open = true;
+            }
         }
-        if fenced {
-            continue;
-        }
-        if let Some(heading) = line.strip_prefix("## ") {
-            in_brief = heading_key(heading) == "in brief";
-        } else if line.starts_with("### ") {
-            starts.push((index, 4));
-        } else if in_brief && line.starts_with("- ") {
-            starts.push((index, 2));
+        fenced ^= fence;
+        if let Some(span) = spans.last_mut().filter(|_| open) {
+            span.end = index + 1;
         }
     }
-    starts
+    spans
 }
 
 /// A daily digest as the editor sees it: every item begins with its ID, such
 /// as `### [D1117.3] Title`.
 fn tagged_daily_digest(label: &str, md: &str) -> String {
-    let mut starts = daily_item_starts(md).into_iter().enumerate().peekable();
+    let mut spans = daily_item_spans(md).into_iter().enumerate().peekable();
     let mut out = String::with_capacity(md.len());
     for (index, line) in md.split_inclusive('\n').enumerate() {
-        match starts.next_if(|(_, (first, _))| *first == index) {
-            Some((number, (_, marker))) => {
-                let (lead, rest) = line.split_at(marker);
+        match spans.next_if(|(_, span)| span.first == index) {
+            Some((number, span)) => {
+                let (lead, rest) = line.split_at(span.marker);
                 out.push_str(&format!("{lead}[{}] {rest}", item_id(label, number + 1)));
             }
             None => out.push_str(line),
@@ -113,15 +136,40 @@ fn tagged_daily_digest(label: &str, md: &str) -> String {
     out
 }
 
-/// The IDs of all the items of the daily digests.
-fn daily_item_ids(digests: &[SubDigest]) -> HashSet<String> {
-    digests
+/// An item of a daily digest, the evidence for the items of a periodic
+/// digest that cite it.
+struct DailyItem {
+    id: String,
+    /// The label of the daily digest.
+    day: String,
+    /// Its text, without the long-thread lines: those are figures that code
+    /// wrote, not something that was said.
+    text: String,
+}
+
+fn daily_items(digests: &[SubDigest]) -> Vec<DailyItem> {
+    let mut items = Vec::new();
+    for digest in digests {
+        let lines: Vec<_> = digest.content.lines().collect();
+        for (number, span) in daily_item_spans(&digest.content).iter().enumerate() {
+            items.push(DailyItem {
+                id: item_id(&digest.label, number + 1),
+                day: digest.label.clone(),
+                text: without_long_thread_lines(&lines[span.first..span.end].join("\n")),
+            });
+        }
+    }
+    items
+}
+
+/// The evidence for an item: the daily items it cites, each with its ID and
+/// its day.
+fn render_evidence(items: &[&DailyItem]) -> String {
+    items
         .iter()
-        .flat_map(|digest| {
-            let count = daily_item_starts(&digest.content).len();
-            (1..=count).map(|number| item_id(&digest.label, number))
-        })
-        .collect()
+        .map(|item| format!("[{}] ({})\n{}\n", item.id, item.day, item.text))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Build the user message for the periodic digest prompt.
@@ -162,27 +210,42 @@ const SECTIONS: [&str; 3] = ["the period in brief", "key developments", "in brie
 struct DraftItem<'a> {
     /// The index of its first line.
     first: usize,
+    /// The index after its last line.
+    end: usize,
     /// What its first line begins with: `### `, `- ` or nothing.
     marker: &'a str,
     /// The rest of its first line.
     text: &'a str,
 }
 
-/// The items of a periodic digest, and what is wrong with the way its
-/// sections are laid out.
-fn scan_draft(draft: &str) -> (Vec<DraftItem<'_>>, Vec<String>) {
+/// A periodic digest as the editor wrote it.
+struct ScannedDraft<'a> {
+    items: Vec<DraftItem<'a>>,
+    /// The lines below the heading `## The period in brief`.
+    overview: Option<Range<usize>>,
+    /// What is wrong with the way its sections are laid out.
+    issues: Vec<String>,
+}
+
+fn scan_draft(draft: &str) -> ScannedDraft<'_> {
     let mut items = Vec::new();
     let mut issues = Vec::new();
+    let mut headings = Vec::new();
+    let mut overview_heading = None;
     let mut section = None;
     let mut after_blank = true;
     let mut stray_text = false;
     for (index, line) in draft.lines().enumerate() {
         let text = line.trim();
         if let Some(heading) = line.strip_prefix("## ") {
+            headings.push(index);
             let key = heading_key(heading);
             match SECTIONS.iter().position(|name| *name == key) {
                 Some(position) if section.is_none_or(|current| position > current) => {
                     section = Some(position);
+                    if position == 0 {
+                        overview_heading = Some(index);
+                    }
                 }
                 Some(_) => issues.push(format!(
                     "`{line}` comes out of order or twice; write the three sections once \
@@ -214,6 +277,7 @@ fn scan_draft(draft: &str) -> (Vec<DraftItem<'_>>, Vec<String>) {
         match item {
             Some((marker, start)) => items.push(DraftItem {
                 first: index,
+                end: index + 1,
                 marker,
                 text: start,
             }),
@@ -229,7 +293,25 @@ fn scan_draft(draft: &str) -> (Vec<DraftItem<'_>>, Vec<String>) {
         }
         after_blank = text.is_empty();
     }
-    (items, issues)
+    let total = draft.lines().count();
+    let heading_after = |index: usize| {
+        headings
+            .iter()
+            .copied()
+            .find(|&heading| heading > index)
+            .unwrap_or(total)
+    };
+    let next_firsts: Vec<_> = items.iter().skip(1).map(|item| item.first).collect();
+    for (number, item) in items.iter_mut().enumerate() {
+        let next_item = next_firsts.get(number).copied().unwrap_or(total);
+        item.end = next_item.min(heading_after(item.first));
+    }
+    let overview = overview_heading.map(|heading| heading + 1..heading_after(heading));
+    ScannedDraft {
+        items,
+        overview,
+        issues,
+    }
 }
 
 fn is_item_id(id: &str) -> bool {
@@ -260,7 +342,7 @@ fn snippet(text: &str) -> String {
 
 /// What is wrong with the tags of the items: one that is missing or
 /// malformed, and the ID of a daily item that does not exist.
-fn tag_issues(items: &[DraftItem<'_>], known: &HashSet<String>) -> Vec<String> {
+fn tag_issues(items: &[DraftItem<'_>], known: &HashSet<&str>) -> Vec<String> {
     let mut issues = Vec::new();
     for item in items {
         match split_item_tag(item.text) {
@@ -284,8 +366,10 @@ fn tag_issues(items: &[DraftItem<'_>], known: &HashSet<String>) -> Vec<String> {
 }
 
 /// What is wrong with the sections and the tags of a draft.
-fn structure_issues(draft: &str, known: &HashSet<String>) -> Vec<String> {
-    let (items, mut issues) = scan_draft(draft);
+fn structure_issues(draft: &str, known: &HashSet<&str>) -> Vec<String> {
+    let ScannedDraft {
+        items, mut issues, ..
+    } = scan_draft(draft);
     if items.is_empty() {
         issues.push(
             "the digest has no item; write the items of `## Key developments` as `###` headings"
@@ -298,7 +382,7 @@ fn structure_issues(draft: &str, known: &HashSet<String>) -> Vec<String> {
 
 /// The draft as it is published, without the tags of its items.
 fn strip_item_tags(draft: &str) -> String {
-    let (items, _) = scan_draft(draft);
+    let items = scan_draft(draft).items;
     let mut items = items.into_iter().peekable();
     let mut out = String::with_capacity(draft.len());
     for (index, line) in draft.split_inclusive('\n').enumerate() {
@@ -310,6 +394,133 @@ fn strip_item_tags(draft: &str) -> String {
         out.push_str(stripped.as_deref().unwrap_or(line));
     }
     out
+}
+
+/// The period that a digest covers, and the daily digests it is written from.
+struct Period<'a> {
+    label: &'a str,
+    granularity: Granularity,
+    digests: &'a [SubDigest],
+}
+
+impl Period<'_> {
+    /// What the auditor may rely on about the period as a whole, such as the
+    /// number of days that have a daily digest.
+    fn facts(&self) -> String {
+        let days: Vec<_> = self
+            .digests
+            .iter()
+            .map(|digest| digest.label.as_str())
+            .collect();
+        format!(
+            "PERIOD FACTS:\nThis is the {} digest for {}. Daily digests exist for {} \
+             days: {}.\n",
+            self.granularity.label(),
+            self.label,
+            days.len(),
+            days.join(", "),
+        )
+    }
+
+    /// The name of the files that trace the digest of one mode.
+    fn trace_label(&self, mode: &str) -> String {
+        let last_day = self.label.rsplit(' ').next().unwrap_or(self.label);
+        format!(
+            "{}-{}-{mode}",
+            self.granularity.label(),
+            last_day.replace('/', "-")
+        )
+    }
+}
+
+/// What the auditor finds wrong with a draft whose items are tagged: every
+/// item against the daily items it cites, and the overview against the items
+/// together with the days of the daily items that they cite.
+async fn audit_draft(
+    draft: &str,
+    daily: &[DailyItem],
+    period: &Period<'_>,
+    what: &str,
+    backend: &Backend,
+    trace_label: &str,
+) -> Result<Vec<String>> {
+    let lines: Vec<_> = draft.lines().collect();
+    let scanned = scan_draft(draft);
+    eprintln!(
+        "[periodic] auditing the {} items of the {what} ...",
+        scanned.items.len()
+    );
+    let mut issues = Vec::new();
+    let mut overview_evidence = format!("{}\nDIGEST ITEMS:\n\n", period.facts());
+    for (number, item) in scanned.items.iter().enumerate() {
+        let location = format!("P{:02}", number + 1);
+        let (ids, rest) = split_item_tag(item.text).context("an item of the digest has no tag")?;
+        let cited: Vec<_> = daily
+            .iter()
+            .filter(|daily| ids.contains(&daily.id.as_str()))
+            .collect();
+        // The tag and the long-thread line are not part of what is audited.
+        let first_line = format!("{}{rest}", item.marker);
+        let excerpt: Vec<(usize, String)> = (item.first..item.end)
+            .map(|index| {
+                let line = if index == item.first {
+                    first_line.as_str()
+                } else {
+                    lines[index]
+                };
+                (index + 1, without_long_thread_lines(line))
+            })
+            .collect();
+        let excerpt: Vec<(usize, &str)> = excerpt
+            .iter()
+            .map(|(number, line)| (*number, line.as_str()))
+            .collect();
+        issues.extend(
+            audit_section(
+                PERIODIC_DIGEST_AUDIT_AGENT,
+                what,
+                &location,
+                &render_evidence(&cited),
+                &excerpt,
+                backend,
+                trace_label,
+            )
+            .await?,
+        );
+        let days: Vec<_> = cited
+            .iter()
+            .map(|daily| format!("{} on {}", daily.id, daily.day))
+            .collect();
+        let text: Vec<_> = excerpt
+            .iter()
+            .map(|(_, line)| *line)
+            .filter(|line| !line.trim().is_empty())
+            .collect();
+        overview_evidence.push_str(&format!(
+            "ITEM {location} (cites {})\n{}\n\n",
+            days.join(", "),
+            text.join("\n"),
+        ));
+    }
+    let overview = scanned
+        .overview
+        .filter(|range| range.clone().any(|index| !lines[index].trim().is_empty()));
+    if let Some(range) = overview {
+        let excerpt: Vec<_> = range.map(|index| (index + 1, lines[index])).collect();
+        issues.extend(
+            audit_section(
+                PERIODIC_DIGEST_AUDIT_AGENT,
+                what,
+                "P00",
+                &overview_evidence,
+                &excerpt,
+                backend,
+                trace_label,
+            )
+            .await?,
+        );
+    }
+    Ok(issues)
 }
 
 /// The lines that mark a long thread, such as
@@ -382,10 +593,23 @@ fn long_thread_issues(digest: &str, digests: &[SubDigest]) -> Vec<String> {
     issues
 }
 
+/// `text` without its long-thread lines.
+fn without_long_thread_lines(text: &str) -> String {
+    let kept = long_thread_line().replace_all(text, "");
+    let lines: Vec<_> = kept.lines().map(str::trim_end).collect();
+    collapse_blank_lines(lines.join("\n").trim())
+}
+
+/// `text` with every run of blank lines closed up to one.
+fn collapse_blank_lines(text: &str) -> String {
+    static BLANKS: OnceLock<Regex> = OnceLock::new();
+    let blanks = BLANKS.get_or_init(|| Regex::new(r"\n{3,}").unwrap());
+    blanks.replace_all(text, "\n\n").into_owned()
+}
+
 /// The digest without the long-thread lines that no sub-period digest
 /// has, so that an invented figure is never published.
 fn without_invented_long_thread_lines(digest: &str, digests: &[SubDigest]) -> String {
-    static BLANKS: OnceLock<Regex> = OnceLock::new();
     let known = known_long_thread_keys(digests);
     let kept = long_thread_line().replace_all(digest, |found: &regex::Captures| {
         let text = found[0].to_string();
@@ -395,29 +619,30 @@ fn without_invented_long_thread_lines(digest: &str, digests: &[SubDigest]) -> St
             String::new()
         }
     });
-    let blanks = BLANKS.get_or_init(|| Regex::new(r"\n{3,}").unwrap());
-    blanks.replace_all(&kept, "\n\n").into_owned()
+    collapse_blank_lines(&kept)
 }
 
 /// One mode's digest.  A draft whose items are not tagged properly, or that
 /// does not treat long threads as described above, is written again once.
 /// If the second draft is not tagged properly either, there is no digest; if
 /// it only has long-thread lines that were not copied, it is published
-/// without them.
+/// without them.  The auditor then compares every item of the accepted draft
+/// with the daily items it cites, and a draft with findings is no digest
+/// either.
 async fn generate_mode(
     mode: &str,
     system: &str,
     user_msg: &str,
-    digests: &[SubDigest],
+    period: &Period<'_>,
     backend: &Backend,
-    granularity: Granularity,
     clean: fn(&str) -> String,
 ) -> Result<String> {
-    let label = granularity.label();
-    let known = daily_item_ids(digests);
+    let label = period.granularity.label();
+    let daily = daily_items(period.digests);
+    let known: HashSet<_> = daily.iter().map(|item| item.id.as_str()).collect();
     let issues_of = |draft: &str| {
         let mut issues = structure_issues(draft, &known);
-        issues.extend(long_thread_issues(draft, digests));
+        issues.extend(long_thread_issues(draft, period.digests));
         issues.truncate(MAX_ISSUES);
         issues
     };
@@ -429,42 +654,48 @@ async fn generate_mode(
             .with_context(|| format!("{label} digest ({mode}) failed"))?;
         anyhow::Ok(clean(&draft))
     };
-    let draft = chat(prompt.clone()).await?;
+    let mut draft = chat(prompt.clone()).await?;
     if is_mock(backend) {
         return Ok(draft);
     }
     let issues = issues_of(&draft);
-    if issues.is_empty() {
-        return Ok(strip_item_tags(&draft));
+    if !issues.is_empty() {
+        eprintln!(
+            "[periodic] {label} digest ({mode}) rejected: {}",
+            issues.join("; ")
+        );
+        let findings: String = issues.iter().map(|issue| format!("- {issue}\n")).collect();
+        draft = chat(format!(
+            "{prompt}\n\nYour previous draft was rejected:\n{findings}\
+             Write the whole digest again and fix every point."
+        ))
+        .await?;
+        let issues = issues_of(&draft);
+        if !issues.is_empty() {
+            let structure = structure_issues(&draft, &known);
+            anyhow::ensure!(
+                structure.is_empty(),
+                "{label} digest ({mode}) rejected again: {}",
+                structure.join("; ")
+            );
+            eprintln!(
+                "[periodic] {label} digest ({mode}) rejected again: {}; publishing it \
+                 without the long-thread lines that no sub-period digest has",
+                issues.join("; ")
+            );
+            draft = without_invented_long_thread_lines(&draft, period.digests);
+        }
     }
-    eprintln!(
-        "[periodic] {label} digest ({mode}) rejected: {}",
-        issues.join("; ")
-    );
-    let findings: String = issues.iter().map(|issue| format!("- {issue}\n")).collect();
-    let draft = chat(format!(
-        "{prompt}\n\nYour previous draft was rejected:\n{findings}\
-         Write the whole digest again and fix every point."
-    ))
-    .await?;
-    let issues = issues_of(&draft);
-    if issues.is_empty() {
-        return Ok(strip_item_tags(&draft));
+
+    let trace_label = period.trace_label(mode);
+    trace_digest_attempt(&trace_label, 0, "audited-draft.md", &draft)?;
+    let what = format!("{label} digest ({mode})");
+    let findings = audit_draft(&draft, &daily, period, &what, backend, &trace_label).await?;
+    if !findings.is_empty() {
+        trace_digest_attempt(&trace_label, 0, "audit-issues.txt", &findings.join("\n"))?;
+        anyhow::bail!("{what} failed the factual audit:\n{}", findings.join("\n"));
     }
-    let structure = structure_issues(&draft, &known);
-    anyhow::ensure!(
-        structure.is_empty(),
-        "{label} digest ({mode}) rejected again: {}",
-        structure.join("; ")
-    );
-    eprintln!(
-        "[periodic] {label} digest ({mode}) rejected again: {}; publishing it \
-         without the long-thread lines that no sub-period digest has",
-        issues.join("; ")
-    );
-    Ok(strip_item_tags(&without_invented_long_thread_lines(
-        &draft, digests,
-    )))
+    Ok(strip_item_tags(&draft))
 }
 
 /// Generate a periodic digest from sub-period digests.
@@ -483,26 +714,21 @@ pub async fn generate_periodic_digest(
         digests.len(),
     );
 
+    let period = Period {
+        label: period_label,
+        granularity,
+        digests,
+    };
     let human = generate_mode(
         "human",
         &system,
         &user_msg,
-        digests,
+        &period,
         backend,
-        granularity,
         normalize_headings,
     )
     .await?;
-    let ai = generate_mode(
-        "ai",
-        &system,
-        &user_msg,
-        digests,
-        backend,
-        granularity,
-        str::to_string,
-    )
-    .await?;
+    let ai = generate_mode("ai", &system, &user_msg, &period, backend, str::to_string).await?;
 
     Ok(PeriodicDigestOutput { human, ai })
 }
@@ -615,10 +841,12 @@ mod tests {
         assert!(issues[0].contains("no `## Long threads` section"));
     }
 
-    /// An editor that answers every request with `reply(user message)`, and
-    /// the backend that talks to it.
-    async fn an_editor(
-        reply: impl Fn(&str) -> String + Send + Sync + 'static,
+    /// An editor that answers the requests for a digest with `editor(user
+    /// message)` and an auditor that answers the requests for an audit with
+    /// `auditor(user message)`, and the backend that talks to them.
+    async fn an_editor_and_auditor(
+        editor: impl Fn(&str) -> String + Send + Sync + 'static,
+        auditor: impl Fn(&str) -> String + Send + Sync + 'static,
     ) -> (wiremock::MockServer, Backend) {
         use wiremock::matchers::method;
         use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -626,10 +854,13 @@ mod tests {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .respond_with(move |request: &wiremock::Request| {
-                let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
-                let user = body["messages"][1]["content"].as_str().unwrap();
+                let reply = if is_audit(request) {
+                    auditor(&user_message(request))
+                } else {
+                    editor(&user_message(request))
+                };
                 ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                    "choices": [{"message": {"role": "assistant", "content": reply(user)}}]
+                    "choices": [{"message": {"role": "assistant", "content": reply}}]
                 }))
             })
             .mount(&server)
@@ -640,6 +871,29 @@ mod tests {
             token: None,
         };
         (server, backend)
+    }
+
+    /// An editor, and an auditor that finds nothing to object to.
+    async fn an_editor(
+        editor: impl Fn(&str) -> String + Send + Sync + 'static,
+    ) -> (wiremock::MockServer, Backend) {
+        an_editor_and_auditor(editor, |_| "OK".to_string()).await
+    }
+
+    fn message(request: &wiremock::Request, index: usize) -> String {
+        let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+        body["messages"][index]["content"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    fn user_message(request: &wiremock::Request) -> String {
+        message(request, 1)
+    }
+
+    fn is_audit(request: &wiremock::Request) -> bool {
+        message(request, 0) == PERIODIC_DIGEST_AUDIT_AGENT
     }
 
     #[tokio::test]
@@ -673,7 +927,8 @@ mod tests {
                 .contains("### fetch: shallow remotes\n\nPosted v10.")
         );
         let requests = server.received_requests().await.unwrap();
-        assert_eq!(requests.len(), 4, "each mode is asked twice");
+        let drafts = requests.iter().filter(|request| !is_audit(request));
+        assert_eq!(drafts.count(), 4, "each mode is asked twice");
     }
 
     #[tokio::test]
@@ -703,16 +958,19 @@ mod tests {
             assert!(!digest.contains("[D0106.1]"), "{digest}");
         }
         let requests = server.received_requests().await.unwrap();
-        assert_eq!(requests.len(), 4, "each mode is asked twice");
-        assert!(requests.iter().any(|request| {
-            String::from_utf8_lossy(&request.body).contains("does not begin with a tag")
-        }));
+        let drafts = requests.iter().filter(|request| !is_audit(request));
+        assert_eq!(drafts.count(), 4, "each mode is asked twice");
+        assert!(
+            requests
+                .iter()
+                .any(|request| { user_message(request).contains("does not begin with a tag") })
+        );
     }
 
     #[tokio::test]
     async fn test_a_digest_that_stays_untagged_is_an_error() {
         let untagged = a_period_with_the_line_on_its_item().replace("[D0106.1] ", "");
-        let (_server, backend) = an_editor(move |_| untagged.clone()).await;
+        let (server, backend) = an_editor(move |_| untagged.clone()).await;
 
         let result = generate_periodic_digest(
             "2025/01/06 -- 2025/01/12",
@@ -726,6 +984,135 @@ mod tests {
             panic!("a digest without tags was published");
         };
         assert!(format!("{err:#}").contains("does not begin with a tag"));
+        let requests = server.received_requests().await.unwrap();
+        assert!(
+            !requests.iter().any(is_audit),
+            "a draft without tags is not audited"
+        );
+    }
+
+    /// Two days of daily digests: a thread on both, and a bullet on the
+    /// second.
+    fn two_days() -> Vec<SubDigest> {
+        vec![
+            SubDigest {
+                label: "2025/01/06".into(),
+                content: "## Notable threads\n\n### Alpha series\n\n\
+                          Alice posted v1 of the alpha series.\n"
+                    .into(),
+            },
+            SubDigest {
+                label: "2025/01/07".into(),
+                content: format!(
+                    "## Notable threads\n\n### Alpha series\n\n{LONG_THREAD_LINE}\n\n\
+                     Bob reviewed the alpha series.\n\n## In brief\n\n\
+                     - Carol fixed a typo.\n"
+                ),
+            },
+        ]
+    }
+
+    /// A digest of those two days: the first item cites both, the second
+    /// the bullet.
+    fn a_digest_of_two_days() -> String {
+        format!(
+            "## The period in brief\n\nAlice's alpha series was reviewed.\n\n\
+             ## Key developments\n\n### [D0106.1 D0107.1] Alpha series reviewed\n\n\
+             Alice posted v1 of the alpha series and Bob reviewed it.\n{LONG_THREAD_LINE}\n\n\
+             ## In brief\n\n[D0107.2] **Typo** -- Carol fixed a typo.\n"
+        )
+    }
+
+    #[tokio::test]
+    async fn test_every_item_is_audited_against_the_daily_items_it_cites() {
+        let digest = a_digest_of_two_days();
+        let (server, backend) =
+            an_editor_and_auditor(move |_| digest.clone(), |_| "OK".to_string()).await;
+
+        let output = generate_periodic_digest(
+            "2025/01/06 -- 2025/01/12",
+            Granularity::Weekly,
+            &two_days(),
+            &backend,
+        )
+        .await
+        .unwrap();
+
+        assert!(!output.human.contains("[D0"), "{}", output.human);
+        let requests = server.received_requests().await.unwrap();
+        let audits: Vec<_> = requests
+            .iter()
+            .filter(|request| is_audit(request))
+            .map(user_message)
+            .collect();
+        assert_eq!(audits.len(), 6, "two items and the overview, in each mode");
+        let (first, second, overview) = (&audits[0], &audits[1], &audits[2]);
+
+        assert!(first.contains("AUDIT LOCATION: P01"));
+        assert!(first.contains(
+            "[D0106.1] (2025/01/06)\n### Alpha series\n\nAlice posted v1 of the alpha series.\n"
+        ));
+        assert!(first.contains(
+            "[D0107.1] (2025/01/07)\n### Alpha series\n\nBob reviewed the alpha series.\n"
+        ));
+        assert!(!first.contains("Carol"), "the bullet is not cited");
+        let excerpt = first.split("DRAFT EXCERPT TO AUDIT").nth(1).unwrap();
+        assert!(excerpt.contains("L0007 ### Alpha series reviewed\n"));
+        assert!(excerpt.contains("L0009 Alice posted v1 of the alpha series and Bob reviewed it."));
+        assert!(!excerpt.contains("[D0"), "the tag is not audited");
+
+        assert!(second.contains("AUDIT LOCATION: P02"));
+        assert!(second.contains("[D0107.2] (2025/01/07)\n- Carol fixed a typo."));
+        assert!(!second.contains("Alice"));
+        let excerpt = second.split("DRAFT EXCERPT TO AUDIT").nth(1).unwrap();
+        assert!(excerpt.contains("L0014 **Typo** -- Carol fixed a typo."));
+        assert!(!excerpt.contains("[D0"), "the tag is not audited");
+
+        assert!(overview.contains("AUDIT LOCATION: P00"));
+        assert!(overview.contains("Daily digests exist for 2 days: 2025/01/06, 2025/01/07."));
+        assert!(overview.contains("ITEM P01 (cites D0106.1 on 2025/01/06, D0107.1 on 2025/01/07)"));
+        assert!(overview.contains("L0003 Alice's alpha series was reviewed."));
+        assert!(audits.iter().all(|audit| !audit.contains("Long thread")));
+    }
+
+    #[tokio::test]
+    async fn test_an_item_with_findings_is_no_digest() {
+        let digest = a_digest_of_two_days();
+        let (_server, backend) = an_editor_and_auditor(
+            move |_| digest.clone(),
+            |user| {
+                if user.contains("AUDIT LOCATION: P01") {
+                    "- P01 ||| L0009 ||| Alice did not review it; Bob did.".to_string()
+                } else if user.contains("AUDIT LOCATION: P00") {
+                    "- P00 ||| L0003 ||| Nobody reviewed it.".to_string()
+                } else {
+                    "OK".to_string()
+                }
+            },
+        )
+        .await;
+
+        let result = generate_periodic_digest(
+            "2025/01/06 -- 2025/01/12",
+            Granularity::Weekly,
+            &two_days(),
+            &backend,
+        )
+        .await;
+
+        let Err(err) = result else {
+            panic!("a digest with findings was published");
+        };
+        let message = format!("{err:#}");
+        assert!(message.contains("weekly digest (human) failed the factual audit"));
+        assert!(message.contains(
+            "P01: line 9 `Alice posted v1 of the alpha series and Bob reviewed it.` -- \
+             Alice did not review it; Bob did."
+        ));
+        assert!(
+            message.contains("P00: line 3 `Alice's alpha series was reviewed.` -- Nobody"),
+            "the overview is audited although an item has findings: {message}"
+        );
     }
 
     /// A daily digest with a thread of the old `## Long threads` section, two
@@ -762,13 +1149,15 @@ mod tests {
             input.contains("\n### not a heading\n"),
             "a line in a code block is no item"
         );
-        let ids = daily_item_ids(std::slice::from_ref(&digest));
-        let expected = ["D0106.1", "D0106.2", "D0106.3", "D0106.4"].map(String::from);
-        assert_eq!(ids, HashSet::from(expected));
+        let ids: Vec<_> = daily_items(std::slice::from_ref(&digest))
+            .into_iter()
+            .map(|item| item.id)
+            .collect();
+        assert_eq!(ids, ["D0106.1", "D0106.2", "D0106.3", "D0106.4"]);
     }
 
-    fn known_ids() -> HashSet<String> {
-        HashSet::from(["D0106.1", "D0106.2", "D0106.3"].map(String::from))
+    fn known_ids() -> HashSet<&'static str> {
+        HashSet::from(["D0106.1", "D0106.2", "D0106.3"])
     }
 
     /// A draft with all three sections and the three shapes of an item.
