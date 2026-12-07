@@ -698,7 +698,8 @@ async fn generate_mode(
     Ok(strip_item_tags(&draft))
 }
 
-/// Generate a periodic digest from sub-period digests.
+/// Generate a periodic digest from sub-period digests.  Both modes are
+/// always tried, so that a failure reports what is wrong with each of them.
 pub async fn generate_periodic_digest(
     period_label: &str,
     granularity: Granularity,
@@ -727,10 +728,20 @@ pub async fn generate_periodic_digest(
         backend,
         normalize_headings,
     )
-    .await?;
-    let ai = generate_mode("ai", &system, &user_msg, &period, backend, str::to_string).await?;
+    .await;
+    let ai = generate_mode("ai", &system, &user_msg, &period, backend, str::to_string).await;
 
-    Ok(PeriodicDigestOutput { human, ai })
+    match (human, ai) {
+        (Ok(human), Ok(ai)) => Ok(PeriodicDigestOutput { human, ai }),
+        (human, ai) => {
+            let failures: Vec<_> = [human.err(), ai.err()]
+                .into_iter()
+                .flatten()
+                .map(|err| format!("{err:#}"))
+                .collect();
+            anyhow::bail!("{}", failures.join("\n"))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1073,6 +1084,40 @@ mod tests {
         assert!(overview.contains("ITEM P01 (cites D0106.1 on 2025/01/06, D0107.1 on 2025/01/07)"));
         assert!(overview.contains("L0003 Alice's alpha series was reviewed."));
         assert!(audits.iter().all(|audit| !audit.contains("Long thread")));
+    }
+
+    #[tokio::test]
+    async fn test_both_modes_are_tried_before_a_failure_is_reported() {
+        let digest = a_digest_of_two_days();
+        let (server, backend) = an_editor_and_auditor(
+            move |_| digest.clone(),
+            |user| {
+                if user.contains("AUDIT LOCATION: P01") {
+                    "- P01 ||| L0009 ||| Alice did not review it; Bob did.".to_string()
+                } else {
+                    "OK".to_string()
+                }
+            },
+        )
+        .await;
+
+        let result = generate_periodic_digest(
+            "2025/01/06 -- 2025/01/12",
+            Granularity::Weekly,
+            &two_days(),
+            &backend,
+        )
+        .await;
+
+        let Err(err) = result else {
+            panic!("a digest with findings was published");
+        };
+        let message = format!("{err:#}");
+        assert!(message.contains("weekly digest (human) failed the factual audit"));
+        assert!(message.contains("weekly digest (ai) failed the factual audit"));
+        let requests = server.received_requests().await.unwrap();
+        let drafts = requests.iter().filter(|request| !is_audit(request));
+        assert_eq!(drafts.count(), 2, "the AI digest is written, too");
     }
 
     #[tokio::test]
