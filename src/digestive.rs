@@ -12,7 +12,7 @@ use std::sync::OnceLock;
 use anyhow::{Context, Result};
 use regex::Regex;
 
-use crate::ai_backend::{self, Backend, is_mock};
+use crate::ai_backend::{self, Backend, is_mock, response_json};
 use crate::audit::{MAX_ISSUES, audit_section};
 use crate::cached_reader::CachedReader;
 use crate::cat_file::{BlobRead, CatFile};
@@ -2079,18 +2079,6 @@ impl TopicSelection {
             notable: ranking,
             brief,
         }
-    }
-}
-
-fn response_json(raw: &str) -> Result<&str> {
-    let raw = raw.trim();
-    if raw.starts_with("```") {
-        raw.split_once('\n')
-            .and_then(|(_, json)| json.strip_suffix("```"))
-            .map(str::trim)
-            .context("response has an incomplete JSON fence")
-    } else {
-        Ok(raw)
     }
 }
 

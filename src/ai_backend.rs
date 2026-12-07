@@ -260,6 +260,18 @@ pub(crate) fn is_mock(_backend: &Backend) -> bool {
     false
 }
 
+pub(crate) fn response_json(raw: &str) -> Result<&str> {
+    let raw = raw.trim();
+    if raw.starts_with("```") {
+        raw.split_once('\n')
+            .and_then(|(_, json)| json.strip_suffix("```"))
+            .map(str::trim)
+            .context("response has an incomplete JSON fence")
+    } else {
+        Ok(raw)
+    }
+}
+
 impl Backend {
     /// Build an Api backend from environment variables.
     ///
