@@ -439,6 +439,76 @@ impl Period<'_> {
     }
 }
 
+/// What the auditor calls the item with the zero-based `number` in a draft.
+fn location_of(number: usize) -> String {
+    format!("P{:02}", number + 1)
+}
+
+/// An item of a draft as the auditor sees it.
+struct ItemView<'a> {
+    /// The daily items that the item cites.
+    cited: Vec<&'a DailyItem>,
+    /// Its lines with their numbers, without its tag and its long-thread
+    /// line: those are not part of what is audited.
+    excerpt: Vec<(usize, String)>,
+}
+
+fn item_views<'a>(
+    lines: &[&str],
+    items: &[DraftItem<'_>],
+    daily: &'a [DailyItem],
+) -> Result<Vec<ItemView<'a>>> {
+    items
+        .iter()
+        .map(|item| {
+            let (ids, rest) =
+                split_item_tag(item.text).context("an item of the digest has no tag")?;
+            let cited = daily
+                .iter()
+                .filter(|daily| ids.contains(&daily.id.as_str()))
+                .collect();
+            let first_line = format!("{}{rest}", item.marker);
+            let excerpt = (item.first..item.end)
+                .map(|index| {
+                    let line = if index == item.first {
+                        first_line.as_str()
+                    } else {
+                        lines[index]
+                    };
+                    (index + 1, without_long_thread_lines(line))
+                })
+                .collect();
+            Ok(ItemView { cited, excerpt })
+        })
+        .collect()
+}
+
+/// What the auditor may rely on for the overview: the period's facts, and
+/// the items with the days of the daily items that they cite.
+fn overview_evidence(period: &Period<'_>, views: &[ItemView<'_>]) -> String {
+    let mut evidence = format!("{}\nDIGEST ITEMS:\n\n", period.facts());
+    for (number, view) in views.iter().enumerate() {
+        let days: Vec<_> = view
+            .cited
+            .iter()
+            .map(|daily| format!("{} on {}", daily.id, daily.day))
+            .collect();
+        let text: Vec<_> = view
+            .excerpt
+            .iter()
+            .map(|(_, line)| line.as_str())
+            .filter(|line| !line.trim().is_empty())
+            .collect();
+        evidence.push_str(&format!(
+            "ITEM {} (cites {})\n{}\n\n",
+            location_of(number),
+            days.join(", "),
+            text.join("\n"),
+        ));
+    }
+    evidence
+}
+
 /// What the auditor finds wrong with a draft whose items are tagged: every
 /// item against the daily items it cites, and the overview against the items
 /// together with the days of the daily items that they cite.  `approved`
@@ -456,7 +526,7 @@ async fn audit_draft(
 ) -> Result<Vec<String>> {
     let lines: Vec<_> = draft.lines().collect();
     let scanned = scan_draft(draft);
-    let location_of = |number: usize| format!("P{:02}", number + 1);
+    let views = item_views(&lines, &scanned.items, daily)?;
     let texts: Vec<_> = scanned
         .items
         .iter()
@@ -473,60 +543,30 @@ async fn audit_draft(
         scanned.items.len()
     );
     let mut issues = Vec::new();
-    let mut overview_evidence = format!("{}\nDIGEST ITEMS:\n\n", period.facts());
-    for (number, item) in scanned.items.iter().enumerate() {
+    for (number, view) in views.iter().enumerate() {
+        if unchanged[number] {
+            continue;
+        }
         let location = location_of(number);
-        let (ids, rest) = split_item_tag(item.text).context("an item of the digest has no tag")?;
-        let cited: Vec<_> = daily
-            .iter()
-            .filter(|daily| ids.contains(&daily.id.as_str()))
-            .collect();
-        // The tag and the long-thread line are not part of what is audited.
-        let first_line = format!("{}{rest}", item.marker);
-        let excerpt: Vec<(usize, String)> = (item.first..item.end)
-            .map(|index| {
-                let line = if index == item.first {
-                    first_line.as_str()
-                } else {
-                    lines[index]
-                };
-                (index + 1, without_long_thread_lines(line))
-            })
-            .collect();
-        let excerpt: Vec<(usize, &str)> = excerpt
+        let excerpt: Vec<(usize, &str)> = view
+            .excerpt
             .iter()
             .map(|(number, line)| (*number, line.as_str()))
             .collect();
-        if !unchanged[number] {
-            let found = audit_section(
-                PERIODIC_DIGEST_AUDIT_AGENT,
-                what,
-                &location,
-                &render_evidence(&cited),
-                &excerpt,
-                backend,
-                trace_label,
-            )
-            .await?;
-            if found.is_empty() {
-                approved.insert(location.clone(), texts[number].clone());
-            }
-            issues.extend(found);
+        let found = audit_section(
+            PERIODIC_DIGEST_AUDIT_AGENT,
+            what,
+            &location,
+            &render_evidence(&view.cited),
+            &excerpt,
+            backend,
+            trace_label,
+        )
+        .await?;
+        if found.is_empty() {
+            approved.insert(location, texts[number].clone());
         }
-        let days: Vec<_> = cited
-            .iter()
-            .map(|daily| format!("{} on {}", daily.id, daily.day))
-            .collect();
-        let text: Vec<_> = excerpt
-            .iter()
-            .map(|(_, line)| *line)
-            .filter(|line| !line.trim().is_empty())
-            .collect();
-        overview_evidence.push_str(&format!(
-            "ITEM {location} (cites {})\n{}\n\n",
-            days.join(", "),
-            text.join("\n"),
-        ));
+        issues.extend(found);
     }
     let overview = scanned
         .overview
@@ -538,7 +578,7 @@ async fn audit_draft(
                 PERIODIC_DIGEST_AUDIT_AGENT,
                 what,
                 "P00",
-                &overview_evidence,
+                &overview_evidence(period, &views),
                 &excerpt,
                 backend,
                 trace_label,
@@ -673,7 +713,7 @@ async fn repair_draft(
     let mut cursor = 0;
     let mut handled = 0;
     for (number, item) in scanned.items.iter().enumerate() {
-        let location = format!("P{:02}", number + 1);
+        let location = location_of(number);
         let found: Vec<_> = findings
             .iter()
             .filter(|finding| finding.starts_with(&format!("{location}: ")))
