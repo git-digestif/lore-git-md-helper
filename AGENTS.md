@@ -140,8 +140,13 @@ daily item, or whose sections are not `## The period in brief`,
 `## Key developments` and `## In brief`, each at most once and in this
 order; it asks once more, and a second failing draft is an error.  A
 draft that passes is audited: each item is compared with the daily items
-it cites, and the opening overview with the items; a draft with findings
-is an error, too.  The tags are removed before the digest is published.
+it cites, and the opening overview with the items.  The auditor sees only
+the cited items, so a finding can mean that the item states a fact of
+another one.  A reviser therefore repairs each item with findings with all
+the daily items of the period in view, citing the ones that its
+statements rest on, and the auditor looks at the repaired items again.  A
+draft that still has findings after the third audit is an error.  The tags
+are removed before the digest is published.
 
 `scripts/daily-digest.sh` runs the pipeline end to end; it replaces the
 hourly "Daily digest" GitHub workflow of the lore-git-md repository,
@@ -193,8 +198,8 @@ cycle at its first push.
 - `--debug` (which has to come first, and goes on to the cycles of the
   loop and the tmux window) traces what the script does with `set -x`,
   leaving out the endpoint, and has `digestive` keep the prompts and
-  answers of its daily digests, and the draft and audits of its weekly
-  and monthly ones, in `trace/<time>/` of the work directory
+  answers of its daily digests, and the drafts, audits and repairs of its
+  weekly and monthly ones, in `trace/<time>/` of the work directory
   (`DIGESTIVE_TRACE_DIR`), with backtraces for panics.
 - `--check` tries what a cycle needs and prints `ok:` or `FAIL:` for
   each thing: the endpoint (set and an https URL, never printed), the
@@ -235,6 +240,8 @@ Prompt files in `prompts/` define the AI agent behavior:
   first editorial workflow and include-all-topics guidance
 - `git-periodic-digest-audit.md`: factual audit of one item of a
   weekly/monthly digest against the daily items it cites
+- `git-periodic-digest-revise.md`: repair of one item of a
+  weekly/monthly digest that the audit found fault with
 
 ## Technology
 
@@ -390,6 +397,8 @@ rewrite that could have changed file contents.
 - `prompts/git-periodic-digest.md` — weekly/monthly digest prompt
 - `prompts/git-periodic-digest-audit.md` — weekly/monthly digest audit
   prompt
+- `prompts/git-periodic-digest-revise.md` — weekly/monthly digest item
+  repair prompt
 - `scripts/daily-digest.sh` — runs cycles of `update-lore-git-md` and
   `digestive`: clones, downloads the helper, fetches, pushes; a log, a
   lock, `--check`, `--status` and `--debug` for finding out what went

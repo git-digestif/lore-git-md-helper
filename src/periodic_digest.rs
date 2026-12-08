@@ -1,13 +1,13 @@
 //! Periodic (weekly/monthly) digest generation from daily digests.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::OnceLock;
 
 use anyhow::{Context, Result};
 use regex::Regex;
 
-use crate::ai_backend::{Backend, is_mock};
+use crate::ai_backend::{Backend, is_mock, response_json};
 use crate::audit::{MAX_ISSUES, audit_section};
 use crate::summarize::normalize_headings;
 use crate::trace::trace_digest_attempt;
@@ -16,7 +16,13 @@ const PERIODIC_DIGEST_AGENT: &str = include_str!("../prompts/git-periodic-digest
 
 const PERIODIC_DIGEST_AUDIT_AGENT: &str = include_str!("../prompts/git-periodic-digest-audit.md");
 
+const PERIODIC_DIGEST_REVISE_AGENT: &str = include_str!("../prompts/git-periodic-digest-revise.md");
+
 const PROJECT_CONTEXT: &str = include_str!("../prompts/git-project-context.md");
+
+/// How often a draft is audited: as the editor wrote it, and again after each
+/// repair of the items with findings.
+const MAX_AUDIT_ROUNDS: usize = 3;
 
 /// Granularity of the periodic digest.
 #[derive(Clone, Copy)]
@@ -435,7 +441,10 @@ impl Period<'_> {
 
 /// What the auditor finds wrong with a draft whose items are tagged: every
 /// item against the daily items it cites, and the overview against the items
-/// together with the days of the daily items that they cite.
+/// together with the days of the daily items that they cite.  `approved`
+/// holds the items, by location, that the auditor found nothing to object to:
+/// an item that has not changed since is not audited again, and one that
+/// passes is added.
 async fn audit_draft(
     draft: &str,
     daily: &[DailyItem],
@@ -443,17 +452,30 @@ async fn audit_draft(
     what: &str,
     backend: &Backend,
     trace_label: &str,
+    approved: &mut HashMap<String, String>,
 ) -> Result<Vec<String>> {
     let lines: Vec<_> = draft.lines().collect();
     let scanned = scan_draft(draft);
+    let location_of = |number: usize| format!("P{:02}", number + 1);
+    let texts: Vec<_> = scanned
+        .items
+        .iter()
+        .map(|item| lines[item.first..item.end].join("\n"))
+        .collect();
+    let unchanged: Vec<_> = texts
+        .iter()
+        .enumerate()
+        .map(|(number, text)| approved.get(&location_of(number)) == Some(text))
+        .collect();
     eprintln!(
-        "[periodic] auditing the {} items of the {what} ...",
+        "[periodic] auditing {} of the {} items of the {what} ...",
+        unchanged.iter().filter(|unchanged| !**unchanged).count(),
         scanned.items.len()
     );
     let mut issues = Vec::new();
     let mut overview_evidence = format!("{}\nDIGEST ITEMS:\n\n", period.facts());
     for (number, item) in scanned.items.iter().enumerate() {
-        let location = format!("P{:02}", number + 1);
+        let location = location_of(number);
         let (ids, rest) = split_item_tag(item.text).context("an item of the digest has no tag")?;
         let cited: Vec<_> = daily
             .iter()
@@ -475,8 +497,8 @@ async fn audit_draft(
             .iter()
             .map(|(number, line)| (*number, line.as_str()))
             .collect();
-        issues.extend(
-            audit_section(
+        if !unchanged[number] {
+            let found = audit_section(
                 PERIODIC_DIGEST_AUDIT_AGENT,
                 what,
                 &location,
@@ -485,8 +507,12 @@ async fn audit_draft(
                 backend,
                 trace_label,
             )
-            .await?,
-        );
+            .await?;
+            if found.is_empty() {
+                approved.insert(location.clone(), texts[number].clone());
+            }
+            issues.extend(found);
+        }
         let days: Vec<_> = cited
             .iter()
             .map(|daily| format!("{} on {}", daily.id, daily.day))
@@ -521,6 +547,177 @@ async fn audit_draft(
         );
     }
     Ok(issues)
+}
+
+/// What the reviser answers with for an item.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RepairedItem {
+    ids: Vec<String>,
+    title: String,
+    body: String,
+}
+
+/// The repair in the reviser's `raw` answer, if it is one that can replace
+/// `item`.  Its IDs are in the order of the daily items.
+fn parse_repair(raw: &str, item: &DraftItem<'_>, daily: &[DailyItem]) -> Result<RepairedItem> {
+    let mut repaired: RepairedItem = serde_json::from_str(response_json(raw)?).context(
+        "a repair is a JSON object with the array `ids` and the strings `title` and `body`",
+    )?;
+    repaired.title = repaired.title.trim().to_string();
+    repaired.body = repaired.body.trim().to_string();
+    anyhow::ensure!(
+        !repaired.title.is_empty() && !repaired.title.contains('\n'),
+        "a repair needs a title on one line"
+    );
+    anyhow::ensure!(!repaired.body.is_empty(), "a repair needs a body");
+    anyhow::ensure!(
+        item.marker == "### " || !repaired.body.contains('\n'),
+        "the body of an In brief item is a single line"
+    );
+    anyhow::ensure!(
+        long_thread_lines(&repaired.body).next().is_none(),
+        "never write a long-thread line"
+    );
+    anyhow::ensure!(
+        !repaired.ids.is_empty(),
+        "a repair cites at least one daily item"
+    );
+    let position = |id: &str| daily.iter().position(|daily| daily.id == id);
+    if let Some(unknown) = repaired.ids.iter().find(|id| position(id).is_none()) {
+        anyhow::bail!("`{unknown}` is the ID of no daily item");
+    }
+    repaired.ids.sort_by_key(|id| position(id));
+    repaired.ids.dedup();
+    Ok(repaired)
+}
+
+/// The lines of `item`, whose current lines are `old`, once it is repaired:
+/// the tag, the text that the reviser wrote, and the long-thread line that
+/// the item had, which only code writes.
+fn render_repaired_item(item: &DraftItem<'_>, old: &[&str], repaired: &RepairedItem) -> String {
+    let tag = format!("[{}]", repaired.ids.join(" "));
+    let note = old.iter().find_map(|line| long_thread_lines(line).next());
+    let mut out = if item.marker == "### " {
+        let mut out = format!("### {tag} {}\n", repaired.title);
+        if let Some(note) = note {
+            out.push_str(&format!("{note}\n"));
+        }
+        out.push_str(&format!("\n{}\n", repaired.body));
+        out
+    } else {
+        let note = note.map(|note| format!(" {note}")).unwrap_or_default();
+        format!(
+            "{}{tag} **{}** -- {}{note}\n",
+            item.marker, repaired.title, repaired.body
+        )
+    };
+    if old.last().is_some_and(|line| line.trim().is_empty()) {
+        out.push('\n');
+    }
+    out
+}
+
+/// The repair that the reviser answers `request` with, asked again once if
+/// the answer is not one.
+async fn repaired_item(
+    request: &str,
+    item: &DraftItem<'_>,
+    daily: &[DailyItem],
+    location: &str,
+    what: &str,
+    backend: &Backend,
+    trace_label: &str,
+) -> Result<RepairedItem> {
+    let label = format!("{trace_label}-revise-{location}");
+    let mut correction = String::new();
+    for attempt in 1..=2 {
+        let prompt = format!("{request}{correction}");
+        trace_digest_attempt(&label, attempt, "input.txt", &prompt)?;
+        let raw = backend
+            .chat_with_options(PERIODIC_DIGEST_REVISE_AGENT, &prompt, Some(0.0))
+            .await
+            .with_context(|| format!("{what} repair failed for {location}"))?;
+        trace_digest_attempt(&label, attempt, "output.txt", &raw)?;
+        match parse_repair(&raw, item, daily) {
+            Ok(repaired) => return Ok(repaired),
+            Err(err) if attempt == 1 => {
+                eprintln!("[periodic] repair of {location} rejected: {err:#}");
+                correction = format!(
+                    "\n\nThe previous answer was rejected: {err:#}\n\
+                     Return only the requested JSON object."
+                );
+            }
+            Err(err) => return Err(err.context(format!("{what} repair of {location} rejected"))),
+        }
+    }
+    unreachable!("the bounded repair loop always returns")
+}
+
+/// The draft with the items repaired that the auditor found fault with.  The
+/// reviser sees all the daily items of the period and not only the ones that
+/// the item cites: a finding can be that the item states a fact of a daily
+/// item that it does not cite.
+async fn repair_draft(
+    draft: &str,
+    findings: &[String],
+    daily: &[DailyItem],
+    what: &str,
+    backend: &Backend,
+    trace_label: &str,
+) -> Result<String> {
+    let lines: Vec<_> = draft.lines().collect();
+    let scanned = scan_draft(draft);
+    let evidence = render_evidence(&daily.iter().collect::<Vec<_>>());
+    let mut out = String::with_capacity(draft.len());
+    let mut cursor = 0;
+    let mut handled = 0;
+    for (number, item) in scanned.items.iter().enumerate() {
+        let location = format!("P{:02}", number + 1);
+        let found: Vec<_> = findings
+            .iter()
+            .filter(|finding| finding.starts_with(&format!("{location}: ")))
+            .map(String::as_str)
+            .collect();
+        if found.is_empty() {
+            continue;
+        }
+        handled += found.len();
+        let kind = if item.marker == "### " {
+            "a Key developments item: a `###` heading and a paragraph"
+        } else {
+            "an In brief item: one paragraph that opens with its topic in bold"
+        };
+        let existing = without_long_thread_lines(&lines[item.first..item.end].join("\n"));
+        let request = format!(
+            "REPAIR ITEM {location}, {kind}\n\nDAILY ITEMS OF THE PERIOD:\n\n{evidence}\n---\n\n\
+             FINDINGS TO ADDRESS:\n{}\n\nEXISTING ITEM:\n\n{existing}",
+            found.join("\n"),
+        );
+        let repaired =
+            repaired_item(&request, item, daily, &location, what, backend, trace_label).await?;
+        for line in &lines[cursor..item.first] {
+            out.push_str(&format!("{line}\n"));
+        }
+        out.push_str(&render_repaired_item(
+            item,
+            &lines[item.first..item.end],
+            &repaired,
+        ));
+        cursor = item.end;
+    }
+    let overview = findings
+        .iter()
+        .filter(|finding| finding.starts_with("P00: "))
+        .count();
+    anyhow::ensure!(
+        handled > 0 && handled + overview == findings.len(),
+        "the findings of the {what} do not map to the items of the draft"
+    );
+    for line in &lines[cursor..] {
+        out.push_str(&format!("{line}\n"));
+    }
+    Ok(out)
 }
 
 /// The lines that mark a long thread, such as
@@ -627,8 +824,10 @@ fn without_invented_long_thread_lines(digest: &str, digests: &[SubDigest]) -> St
 /// If the second draft is not tagged properly either, there is no digest; if
 /// it only has long-thread lines that were not copied, it is published
 /// without them.  The auditor then compares every item of the accepted draft
-/// with the daily items it cites, and a draft with findings is no digest
-/// either.
+/// with the daily items it cites.  A reviser repairs the items with findings,
+/// with all the daily items of the period in view, and the auditor looks at
+/// the repaired items again.  A draft that still has findings after
+/// `MAX_AUDIT_ROUNDS` audits is no digest either.
 async fn generate_mode(
     mode: &str,
     system: &str,
@@ -688,14 +887,43 @@ async fn generate_mode(
     }
 
     let trace_label = period.trace_label(mode);
-    trace_digest_attempt(&trace_label, 0, "audited-draft.md", &draft)?;
     let what = format!("{label} digest ({mode})");
-    let findings = audit_draft(&draft, &daily, period, &what, backend, &trace_label).await?;
-    if !findings.is_empty() {
-        trace_digest_attempt(&trace_label, 0, "audit-issues.txt", &findings.join("\n"))?;
-        anyhow::bail!("{what} failed the factual audit:\n{}", findings.join("\n"));
+    let mut approved = HashMap::new();
+    let mut findings = Vec::new();
+    for round in 1..=MAX_AUDIT_ROUNDS {
+        trace_digest_attempt(&trace_label, round, "audited-draft.md", &draft)?;
+        let round_label = format!("{trace_label}-{round}");
+        findings = audit_draft(
+            &draft,
+            &daily,
+            period,
+            &what,
+            backend,
+            &round_label,
+            &mut approved,
+        )
+        .await?;
+        if findings.is_empty() {
+            return Ok(strip_item_tags(&draft));
+        }
+        trace_digest_attempt(
+            &trace_label,
+            round,
+            "audit-issues.txt",
+            &findings.join("\n"),
+        )?;
+        // Only the overview has findings: no item can be repaired.
+        let repairable = findings.iter().any(|finding| !finding.starts_with("P00: "));
+        if round == MAX_AUDIT_ROUNDS || !repairable {
+            break;
+        }
+        eprintln!(
+            "[periodic] the audit of the {what} has {} findings in round {round}; repairing",
+            findings.len()
+        );
+        draft = repair_draft(&draft, &findings, &daily, &what, backend, &round_label).await?;
     }
-    Ok(strip_item_tags(&draft))
+    anyhow::bail!("{what} failed the factual audit:\n{}", findings.join("\n"))
 }
 
 /// Generate a periodic digest from sub-period digests.  Both modes are
@@ -853,11 +1081,14 @@ mod tests {
     }
 
     /// An editor that answers the requests for a digest with `editor(user
-    /// message)` and an auditor that answers the requests for an audit with
-    /// `auditor(user message)`, and the backend that talks to them.
-    async fn an_editor_and_auditor(
+    /// message)`, an auditor that answers the requests for an audit with
+    /// `auditor(user message)`, a reviser that answers the requests for a
+    /// repair with `reviser(user message)`, and the backend that talks to
+    /// them.
+    async fn an_editor_auditor_and_reviser(
         editor: impl Fn(&str) -> String + Send + Sync + 'static,
         auditor: impl Fn(&str) -> String + Send + Sync + 'static,
+        reviser: impl Fn(&str) -> String + Send + Sync + 'static,
     ) -> (wiremock::MockServer, Backend) {
         use wiremock::matchers::method;
         use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -867,6 +1098,8 @@ mod tests {
             .respond_with(move |request: &wiremock::Request| {
                 let reply = if is_audit(request) {
                     auditor(&user_message(request))
+                } else if is_revise(request) {
+                    reviser(&user_message(request))
                 } else {
                     editor(&user_message(request))
                 };
@@ -882,6 +1115,14 @@ mod tests {
             token: None,
         };
         (server, backend)
+    }
+
+    /// An editor and an auditor, and no reviser to ask.
+    async fn an_editor_and_auditor(
+        editor: impl Fn(&str) -> String + Send + Sync + 'static,
+        auditor: impl Fn(&str) -> String + Send + Sync + 'static,
+    ) -> (wiremock::MockServer, Backend) {
+        an_editor_auditor_and_reviser(editor, auditor, |_| "no repair expected".to_string()).await
     }
 
     /// An editor, and an auditor that finds nothing to object to.
@@ -905,6 +1146,23 @@ mod tests {
 
     fn is_audit(request: &wiremock::Request) -> bool {
         message(request, 0) == PERIODIC_DIGEST_AUDIT_AGENT
+    }
+
+    fn is_revise(request: &wiremock::Request) -> bool {
+        message(request, 0) == PERIODIC_DIGEST_REVISE_AGENT
+    }
+
+    /// What a reviser answers with.
+    fn a_repair(ids: &[&str], title: &str, body: &str) -> String {
+        serde_json::json!({"ids": ids, "title": title, "body": body}).to_string()
+    }
+
+    /// The `LNNNN` ID of the line of the excerpt in an audit request that
+    /// contains `text`.
+    fn line_id(user: &str, text: &str) -> String {
+        let excerpt = user.split("DRAFT EXCERPT TO AUDIT").nth(1).unwrap();
+        let line = excerpt.lines().find(|line| line.contains(text)).unwrap();
+        line.split(' ').next().unwrap().to_string()
     }
 
     #[tokio::test]
@@ -1002,7 +1260,7 @@ mod tests {
         );
     }
 
-    /// Two days of daily digests: a thread on both, and a bullet on the
+    /// Two days of daily digests: a thread on both, and two bullets on the
     /// second.
     fn two_days() -> Vec<SubDigest> {
         vec![
@@ -1017,7 +1275,7 @@ mod tests {
                 content: format!(
                     "## Notable threads\n\n### Alpha series\n\n{LONG_THREAD_LINE}\n\n\
                      Bob reviewed the alpha series.\n\n## In brief\n\n\
-                     - Carol fixed a typo.\n"
+                     - Carol fixed a typo.\n- Dan fixed a comment.\n"
                 ),
             },
         ]
@@ -1089,14 +1347,22 @@ mod tests {
     #[tokio::test]
     async fn test_both_modes_are_tried_before_a_failure_is_reported() {
         let digest = a_digest_of_two_days();
-        let (server, backend) = an_editor_and_auditor(
+        let (server, backend) = an_editor_auditor_and_reviser(
             move |_| digest.clone(),
             |user| {
                 if user.contains("AUDIT LOCATION: P01") {
-                    "- P01 ||| L0009 ||| Alice did not review it; Bob did.".to_string()
+                    let line = line_id(user, "Alice posted");
+                    format!("- P01 ||| {line} ||| Alice did not review it; Bob did.")
                 } else {
                     "OK".to_string()
                 }
+            },
+            |_| {
+                a_repair(
+                    &["D0106.1", "D0107.1"],
+                    "Alpha series reviewed",
+                    "Alice posted v1 of the alpha series and Bob reviewed it.",
+                )
             },
         )
         .await;
@@ -1116,23 +1382,197 @@ mod tests {
         assert!(message.contains("weekly digest (human) failed the factual audit"));
         assert!(message.contains("weekly digest (ai) failed the factual audit"));
         let requests = server.received_requests().await.unwrap();
-        let drafts = requests.iter().filter(|request| !is_audit(request));
+        let drafts = requests
+            .iter()
+            .filter(|request| !is_audit(request) && !is_revise(request));
         assert_eq!(drafts.count(), 2, "the AI digest is written, too");
+    }
+
+    #[tokio::test]
+    async fn test_an_item_with_findings_is_repaired_and_audited_again() {
+        let draft = format!(
+            "## The period in brief\n\nAlice's alpha series was reviewed.\n\n\
+             ## Key developments\n\n### [D0106.1 D0107.1] Alpha series reviewed\n\n\
+             Alice posted v1 of the alpha series and Bob reviewed it.\n{LONG_THREAD_LINE}\n\n\
+             ## In brief\n\n[D0107.2] **Typo** -- Carol fixed every typo. {LONG_THREAD_LINE}\n\n\
+             [D0107.3] **Comment** -- Dan fixed a comment.\n"
+        );
+        let (server, backend) = an_editor_auditor_and_reviser(
+            move |_| draft.clone(),
+            |user| {
+                if user.contains("AUDIT LOCATION: P01") && user.contains("series and Bob reviewed")
+                {
+                    let line = line_id(user, "Alice posted");
+                    format!("- P01 ||| {line} ||| Alice did not review it; Bob did.")
+                } else if user.contains("AUDIT LOCATION: P02") && user.contains("every typo") {
+                    let line = line_id(user, "Carol fixed");
+                    format!("- P02 ||| {line} ||| Carol fixed one typo, not every one.")
+                } else {
+                    "OK".to_string()
+                }
+            },
+            |user| {
+                if user.contains("REPAIR ITEM P01") {
+                    a_repair(
+                        &["D0107.2", "D0107.1", "D0106.1"],
+                        "Alpha series reviewed",
+                        "Alice posted v1 of the alpha series; Bob reviewed it.",
+                    )
+                } else {
+                    a_repair(&["D0107.2"], "Typo", "Carol fixed a typo.")
+                }
+            },
+        )
+        .await;
+
+        let output = generate_periodic_digest(
+            "2025/01/06 -- 2025/01/12",
+            Granularity::Weekly,
+            &two_days(),
+            &backend,
+        )
+        .await
+        .unwrap();
+
+        // The long-thread line stays with each item, and the tags go.
+        assert_eq!(
+            output.ai,
+            format!(
+                "## The period in brief\n\nAlice's alpha series was reviewed.\n\n\
+                 ## Key developments\n\n### Alpha series reviewed\n{LONG_THREAD_LINE}\n\n\
+                 Alice posted v1 of the alpha series; Bob reviewed it.\n\n\
+                 ## In brief\n\n**Typo** -- Carol fixed a typo. {LONG_THREAD_LINE}\n\n\
+                 **Comment** -- Dan fixed a comment.\n"
+            )
+        );
+
+        let requests = server.received_requests().await.unwrap();
+        let repairs: Vec<_> = requests
+            .iter()
+            .filter(|request| is_revise(request))
+            .map(user_message)
+            .collect();
+        assert_eq!(repairs.len(), 4, "two items in each mode");
+        let first = &repairs[0];
+        assert!(first.contains("REPAIR ITEM P01, a Key developments item"));
+        for daily in [
+            "[D0106.1] (2025/01/06)\n### Alpha series\n\nAlice posted v1 of the alpha series.\n",
+            "[D0107.1] (2025/01/07)\n### Alpha series\n\nBob reviewed the alpha series.\n",
+            "[D0107.3] (2025/01/07)\n- Dan fixed a comment.",
+        ] {
+            assert!(first.contains(daily), "all the daily items: {daily}");
+        }
+        assert!(first.contains(
+            "FINDINGS TO ADDRESS:\nP01: line 9 `Alice posted v1 of the alpha series and Bob \
+             reviewed it.` -- Alice did not review it; Bob did."
+        ));
+        assert!(first.contains(
+            "EXISTING ITEM:\n\n### [D0106.1 D0107.1] Alpha series reviewed\n\n\
+             Alice posted v1 of the alpha series and Bob reviewed it."
+        ));
+        assert!(!first.contains("Long thread"));
+        assert!(repairs[1].contains("REPAIR ITEM P02, an In brief item"));
+
+        let audits: Vec<_> = requests
+            .iter()
+            .filter(|request| is_audit(request))
+            .map(user_message)
+            .collect();
+        let audits_of = |location: &str| -> Vec<&String> {
+            let marker = format!("AUDIT LOCATION: {location}\n");
+            audits.iter().filter(|a| a.contains(&marker)).collect()
+        };
+        let p01 = audits_of("P01");
+        assert_eq!(p01.len(), 4, "two rounds in each mode");
+        assert!(!p01[0].contains("Carol"));
+        assert!(
+            p01[1].contains("[D0107.2] (2025/01/07)\n- Carol fixed a typo."),
+            "the repair cites another daily item, which the auditor then sees"
+        );
+        assert_eq!(audits_of("P02").len(), 4);
+        assert_eq!(
+            audits_of("P03").len(),
+            2,
+            "an item that passed is not audited again"
+        );
+        assert_eq!(audits_of("P00").len(), 4, "the overview is audited again");
+    }
+
+    #[tokio::test]
+    async fn test_an_answer_that_is_no_repair_is_asked_for_again() {
+        let digest = a_digest_of_two_days();
+        let (server, backend) = an_editor_auditor_and_reviser(
+            move |_| digest.clone(),
+            |user| {
+                if user.contains("AUDIT LOCATION: P01") && user.contains("series and Bob reviewed")
+                {
+                    let line = line_id(user, "Alice posted");
+                    format!("- P01 ||| {line} ||| Alice did not review it; Bob did.")
+                } else {
+                    "OK".to_string()
+                }
+            },
+            |user| {
+                // An ID that no daily item has, until the reviser is told so.
+                let id = if user.contains("was rejected") {
+                    "D0106.1"
+                } else {
+                    "D9999.1"
+                };
+                a_repair(
+                    &[id],
+                    "Alpha series reviewed",
+                    "Alice posted v1 of the alpha series; Bob reviewed it.",
+                )
+            },
+        )
+        .await;
+
+        let output = generate_periodic_digest(
+            "2025/01/06 -- 2025/01/12",
+            Granularity::Weekly,
+            &two_days(),
+            &backend,
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            output
+                .ai
+                .contains("Alice posted v1 of the alpha series; Bob reviewed it.")
+        );
+        let requests = server.received_requests().await.unwrap();
+        let repairs: Vec<_> = requests
+            .iter()
+            .filter(|request| is_revise(request))
+            .map(user_message)
+            .collect();
+        assert_eq!(repairs.len(), 4, "each mode is asked twice");
+        assert!(repairs[1].contains("`D9999.1` is the ID of no daily item"));
     }
 
     #[tokio::test]
     async fn test_an_item_with_findings_is_no_digest() {
         let digest = a_digest_of_two_days();
-        let (_server, backend) = an_editor_and_auditor(
+        let (_server, backend) = an_editor_auditor_and_reviser(
             move |_| digest.clone(),
             |user| {
                 if user.contains("AUDIT LOCATION: P01") {
-                    "- P01 ||| L0009 ||| Alice did not review it; Bob did.".to_string()
+                    let line = line_id(user, "Alice posted");
+                    format!("- P01 ||| {line} ||| Alice did not review it; Bob did.")
                 } else if user.contains("AUDIT LOCATION: P00") {
                     "- P00 ||| L0003 ||| Nobody reviewed it.".to_string()
                 } else {
                     "OK".to_string()
                 }
+            },
+            |_| {
+                a_repair(
+                    &["D0106.1", "D0107.1"],
+                    "Alpha series reviewed",
+                    "Alice posted v1 of the alpha series and Bob reviewed it.",
+                )
             },
         )
         .await;
@@ -1150,10 +1590,13 @@ mod tests {
         };
         let message = format!("{err:#}");
         assert!(message.contains("weekly digest (human) failed the factual audit"));
-        assert!(message.contains(
-            "P01: line 9 `Alice posted v1 of the alpha series and Bob reviewed it.` -- \
-             Alice did not review it; Bob did."
-        ));
+        assert!(
+            message.contains(
+                "P01: line 10 `Alice posted v1 of the alpha series and Bob reviewed it.` -- \
+                 Alice did not review it; Bob did."
+            ),
+            "the findings are those of the last audit, of the repaired item: {message}"
+        );
         assert!(
             message.contains("P00: line 3 `Alice's alpha series was reviewed.` -- Nobody"),
             "the overview is audited although an item has findings: {message}"
