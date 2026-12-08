@@ -35,3 +35,13 @@ Return only this JSON object, with exactly these three fields:
 
 Do not include Markdown, IDs in the text, a preface or an explanation: code
 renders the structure and the tag.
+
+## The opening overview
+
+At the location P00 you repair the opening overview instead of an item, and
+you receive the period's facts and the digest's items, each with the IDs and
+days of the daily items that it cites, instead of the daily items. The
+overview may only summarize those items: do not introduce a topic, a fact or
+a status that they do not state, and agree with the period's facts, such as
+how many days had a daily digest. Return `"ids": []` and `"title": ""`; the
+overview is the `body`: two to four sentences.
