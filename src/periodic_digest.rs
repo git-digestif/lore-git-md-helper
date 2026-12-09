@@ -22,7 +22,7 @@ const PROJECT_CONTEXT: &str = include_str!("../prompts/git-project-context.md");
 
 /// How often a draft is audited: as the editor wrote it, and again after each
 /// repair of the items with findings.
-const MAX_AUDIT_ROUNDS: usize = 3;
+const MAX_AUDIT_ROUNDS: usize = 5;
 
 /// Granularity of the periodic digest.
 #[derive(Clone, Copy)]

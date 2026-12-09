@@ -146,7 +146,7 @@ another one.  A reviser therefore repairs each item with findings with all
 the daily items of the period in view, citing the ones that its
 statements rest on, and then the overview, if it has findings, from the
 repaired items; the auditor looks at the repaired parts again.  A draft
-that still has findings after the third audit is an error.  The tags are
+that still has findings after the fifth audit is an error.  The tags are
 removed before the digest is published.
 
 `scripts/daily-digest.sh` runs the pipeline end to end; it replaces the
