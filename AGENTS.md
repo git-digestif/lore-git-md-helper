@@ -131,6 +131,24 @@ Code rejects a draft with a line that is not such a copy or with a
 `## Long threads` section, and asks once more; a second failing draft is
 published without the lines that are not copies.
 
+Every item of a daily digest is shown to the editor of a weekly or monthly
+digest with an ID such as `[D1117.3]` (the month and day, and the
+item's position), and the editor begins every item of its digest with the
+IDs of the daily items it condenses, such as `[D1117.3 D1119.1]`.  Code
+rejects a draft with an item whose tag is missing, malformed or names no
+daily item, or whose sections are not `## The period in brief`,
+`## Key developments` and `## In brief`, each at most once and in this
+order; it asks once more, and a second failing draft is an error.  A
+draft that passes is audited: each item is compared with the daily items
+it cites, and the opening overview with the items.  The auditor sees only
+the cited items, so a finding can mean that the item states a fact of
+another one.  A reviser therefore repairs each item with findings with all
+the daily items of the period in view, citing the ones that its
+statements rest on, and then the overview, if it has findings, from the
+repaired items; the auditor looks at the repaired parts again.  A draft
+that still has findings after the fifth audit is an error.  The tags are
+removed before the digest is published.
+
 `scripts/daily-digest.sh` runs the pipeline end to end; it replaces the
 hourly "Daily digest" GitHub workflow of the lore-git-md repository,
 which no longer runs on a schedule.  One cycle clones whichever of the
@@ -181,7 +199,8 @@ cycle at its first push.
 - `--debug` (which has to come first, and goes on to the cycles of the
   loop and the tmux window) traces what the script does with `set -x`,
   leaving out the endpoint, and has `digestive` keep the prompts and
-  answers of its daily digests in `trace/<time>/` of the work directory
+  answers of its daily digests, and the drafts, audits and repairs of its
+  weekly and monthly ones, in `trace/<time>/` of the work directory
   (`DIGESTIVE_TRACE_DIR`), with backtraces for panics.
 - `--check` tries what a cycle needs and prints `ok:` or `FAIL:` for
   each thing: the endpoint (set and an https URL, never printed), the
@@ -220,6 +239,10 @@ Prompt files in `prompts/` define the AI agent behavior:
 - `git-daily-digest.md`: daily digest with thread-delta approach
 - `git-periodic-digest.md`: weekly/monthly digest with inventory-
   first editorial workflow and include-all-topics guidance
+- `git-periodic-digest-audit.md`: factual audit of one item of a
+  weekly/monthly digest against the daily items it cites
+- `git-periodic-digest-revise.md`: repair of one item of a
+  weekly/monthly digest that the audit found fault with
 
 ## Technology
 
@@ -344,6 +367,10 @@ rewrite that could have changed file contents.
   `Digestive` struct, email summarization, daily digest generation
 - `src/periodic_digest.rs` — weekly and monthly digest generation from
   sub-period digests, with cache-aware collection
+- `src/audit.rs` — the factual audit of daily, weekly and monthly digests:
+  an auditor model checks an excerpt of a draft against its evidence
+- `src/trace.rs` — keeps the prompts and answers of the model calls that
+  write digests (`DIGESTIVE_TRACE_DIR`)
 - `src/summarize.rs` — per-email summarization (four AI calls per email)
 - `src/thread_activity.rs` — thread size counts and the long-thread
   thresholds
@@ -369,6 +396,10 @@ rewrite that could have changed file contents.
 - `prompts/git-project-context.md` — shared project context
 - `prompts/git-daily-digest.md` — daily digest prompt
 - `prompts/git-periodic-digest.md` — weekly/monthly digest prompt
+- `prompts/git-periodic-digest-audit.md` — weekly/monthly digest audit
+  prompt
+- `prompts/git-periodic-digest-revise.md` — weekly/monthly digest item
+  repair prompt
 - `scripts/daily-digest.sh` — runs cycles of `update-lore-git-md` and
   `digestive`: clones, downloads the helper, fetches, pushes; a log, a
   lock, `--check`, `--status` and `--debug` for finding out what went

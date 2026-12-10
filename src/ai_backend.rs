@@ -248,6 +248,30 @@ pub enum Backend {
     MockContentFilter,
 }
 
+/// The deterministic test mock can emit neither extractor syntax nor a
+/// contract-conforming digest; pipeline tests exercise plumbing only.
+#[cfg(test)]
+pub(crate) fn is_mock(backend: &Backend) -> bool {
+    matches!(backend, Backend::Mock { .. })
+}
+
+#[cfg(not(test))]
+pub(crate) fn is_mock(_backend: &Backend) -> bool {
+    false
+}
+
+pub(crate) fn response_json(raw: &str) -> Result<&str> {
+    let raw = raw.trim();
+    if raw.starts_with("```") {
+        raw.split_once('\n')
+            .and_then(|(_, json)| json.strip_suffix("```"))
+            .map(str::trim)
+            .context("response has an incomplete JSON fence")
+    } else {
+        Ok(raw)
+    }
+}
+
 impl Backend {
     /// Build an Api backend from environment variables.
     ///

@@ -17,6 +17,7 @@ pub mod thread_file;
 
 pub mod ai_backend;
 pub mod annotate;
+pub mod audit;
 pub mod azure_cli_token;
 pub mod date_range;
 pub mod date_util;
@@ -26,6 +27,7 @@ pub mod periodic_digest;
 pub mod summarize;
 pub mod thread_activity;
 pub mod thread_deltas;
+pub mod trace;
 pub mod wc_parse;
 
 pub mod rag_db;

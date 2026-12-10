@@ -18,8 +18,9 @@
 # window of the tmux session, unless it runs in one already.  --register-task
 # registers a Windows scheduled task that does that every hour.  --debug,
 # which comes first, traces what the script does (the endpoint is left out)
-# and has digestive keep the prompts and answers of its daily digests in
-# trace/ of the work directory.
+# and has digestive keep the prompts and answers of its daily digests, and
+# the drafts, audits and repairs of its weekly and monthly ones, in trace/ of
+# the work directory.
 #
 # LORE_GIT_MD_WORK_DIR names the work directory (default: the current
 # directory), which is created if missing and which the script changes into.

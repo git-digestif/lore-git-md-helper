@@ -12,7 +12,8 @@ use std::sync::OnceLock;
 use anyhow::{Context, Result};
 use regex::Regex;
 
-use crate::ai_backend::{self, Backend};
+use crate::ai_backend::{self, Backend, is_mock, response_json};
+use crate::audit::{MAX_ISSUES, audit_section};
 use crate::cached_reader::CachedReader;
 use crate::cat_file::{BlobRead, CatFile};
 use crate::date_util::{add_days, day_of, iso_sunday, month_of, parse_day};
@@ -24,6 +25,7 @@ use crate::summarize::{self, EmailContext};
 use crate::thread_activity::ThreadActivity;
 use crate::thread_deltas::{self, ThreadDeltas};
 use crate::thread_file::{self, ThreadTree};
+use crate::trace::trace_digest_attempt;
 use crate::wc_parse::{self, WcTopic};
 
 /// An email in the date range, with its thread root and summary status.
@@ -2080,18 +2082,6 @@ impl TopicSelection {
     }
 }
 
-fn response_json(raw: &str) -> Result<&str> {
-    let raw = raw.trim();
-    if raw.starts_with("```") {
-        raw.split_once('\n')
-            .and_then(|(_, json)| json.strip_suffix("```"))
-            .map(str::trim)
-            .context("response has an incomplete JSON fence")
-    } else {
-        Ok(raw)
-    }
-}
-
 fn parse_topic_ranking(raw: &str, packets: &[TopicPacket]) -> Result<Vec<String>> {
     let ranking: Vec<String> = serde_json::from_str(response_json(raw)?)
         .context("topic ranking must be a JSON ID array")?;
@@ -2209,8 +2199,6 @@ const GENERIC_LABELS: [&str; 10] = [
     "review highlights",
     "current status",
 ];
-
-const MAX_ISSUES: usize = 8;
 
 /// Drafts rejected by the structural checks and drafts flagged by the
 /// factual audit are limited separately: a writer that keeps missing
@@ -2528,16 +2516,6 @@ async fn revise_digest_items(
     Ok(out)
 }
 
-fn trace_digest_attempt(label: &str, attempt: usize, suffix: &str, content: &str) -> Result<()> {
-    let Some(dir) = std::env::var_os("DIGESTIVE_TRACE_DIR") else {
-        return Ok(());
-    };
-    let dir = std::path::Path::new(&dir);
-    std::fs::create_dir_all(dir).context("create daily digest trace directory")?;
-    std::fs::write(dir.join(format!("{label}-{attempt}-{suffix}")), content)
-        .context("write daily digest trace")
-}
-
 struct AuditSection<'a> {
     topic_id: Option<&'a str>,
     lines: Vec<(usize, &'a str)>,
@@ -2611,8 +2589,16 @@ async fn audit_digest(
             .collect::<Vec<_>>()
             .join("\n");
         if approved.get(id) != Some(&text) {
-            let findings =
-                audit_section(id, &packet.evidence(), section, backend, trace_label).await?;
+            let findings = audit_section(
+                DAILY_DIGEST_AUDIT_AGENT,
+                "daily digest",
+                id,
+                &packet.evidence(),
+                &section.lines,
+                backend,
+                trace_label,
+            )
+            .await?;
             if !findings.is_empty() {
                 issues.extend(findings);
                 if issues.len() >= MAX_ISSUES {
@@ -2629,106 +2615,18 @@ async fn audit_digest(
         return Ok(issues);
     }
     if let Some(overview) = sections.iter().find(|section| section.topic_id.is_none()) {
-        return audit_section("T00", &verified, overview, backend, trace_label).await;
+        return audit_section(
+            DAILY_DIGEST_AUDIT_AGENT,
+            "daily digest",
+            "T00",
+            &verified,
+            &overview.lines,
+            backend,
+            trace_label,
+        )
+        .await;
     }
     Ok(Vec::new())
-}
-
-async fn audit_section(
-    location: &str,
-    evidence: &str,
-    section: &AuditSection<'_>,
-    backend: &Backend,
-    trace_label: &str,
-) -> Result<Vec<String>> {
-    let numbered = section
-        .lines
-        .iter()
-        .filter(|(_, line)| !line.trim().is_empty())
-        .map(|(line_number, line)| format!("L{line_number:04} {line}"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let base = format!(
-        "AUDIT LOCATION: {location}\n\nEVIDENCE:\n\n{evidence}\n---\n\n\
-         DRAFT EXCERPT TO AUDIT -- ORIGINAL LINE IDS:\n\n{numbered}",
-    );
-    let label = format!("{trace_label}-audit-{location}");
-    let mut correction = String::new();
-    for attempt in 1..=2 {
-        let prompt = format!("{base}{correction}");
-        trace_digest_attempt(&label, attempt, "input.txt", &prompt)?;
-        let verdict = backend
-            .chat_audit(DAILY_DIGEST_AUDIT_AGENT, &prompt, Some(0.0))
-            .await
-            .with_context(|| format!("daily digest factual audit failed for {location}"))?;
-        trace_digest_attempt(&label, attempt, "output.txt", &verdict)?;
-        match parse_audit_verdict(&verdict, location, &section.lines) {
-            Ok(issues) => return Ok(issues),
-            Err(err) if attempt == 1 => {
-                eprintln!("[digestive] factual auditor response rejected: {err:#}");
-                correction = format!(
-                    "\n\nMANDATORY AUDIT FORMAT CORRECTION:\n\
-                     The previous verdict was rejected: {err:#}\n\
-                     Audit the same excerpt again. Use location {location} \
-                     and copy one `LNNNN` citation ID from DRAFT EXCERPT TO \
-                     AUDIT. Do not cite a source email or another topic.\n",
-                );
-            }
-            Err(err) => return Err(err),
-        }
-    }
-    unreachable!("the bounded audit loop always returns")
-}
-
-fn parse_audit_verdict(
-    verdict: &str,
-    location: &str,
-    lines: &[(usize, &str)],
-) -> Result<Vec<String>> {
-    if verdict.trim() == "OK" {
-        return Ok(Vec::new());
-    }
-    let mut issues = Vec::new();
-    for line in verdict.lines().filter(|line| !line.trim().is_empty()) {
-        let line = line.trim().trim_start_matches(['-', '*', ' ']).trim();
-        let mut fields = line.splitn(3, "|||").map(str::trim);
-        let topic = fields.next().unwrap_or_default();
-        let citation = fields
-            .next()
-            .context("factual audit finding has no draft line citation")?;
-        let issue = fields
-            .next()
-            .context("factual audit finding has no explanation")?;
-        anyhow::ensure!(
-            topic == location,
-            "factual audit named {topic}, expected {location}"
-        );
-        anyhow::ensure!(
-            !issue.is_empty(),
-            "factual audit finding has an empty explanation"
-        );
-        let line_number = citation
-            .strip_prefix('L')
-            .context("factual audit citation does not start with `L`")?
-            .parse::<usize>()
-            .context("factual audit citation is not a line number")?;
-        let (_, line) = lines
-            .iter()
-            .find(|(number, _)| *number == line_number)
-            .with_context(|| {
-                format!("factual auditor cited line `{citation}` outside {location}")
-            })?;
-        anyhow::ensure!(
-            !line.trim().is_empty(),
-            "factual auditor cited a blank draft line"
-        );
-        issues.push(format!("{topic}: line {line_number} `{line}` -- {issue}"));
-    }
-    if issues.is_empty() {
-        anyhow::bail!("the factual auditor rejected the draft without naming an issue");
-    }
-    issues.truncate(MAX_ISSUES);
-    Ok(issues)
 }
 
 fn output_contract(mode: &DigestMode, ids: &[&str]) -> String {
@@ -2785,18 +2683,6 @@ fn correction_block(issues: &[String]) -> String {
              rejected draft is not shown to you and none of its shape may be \
              reused. Satisfy every point of the FINAL OUTPUT CONTRACT above.",
     )
-}
-
-/// The deterministic test mock can emit neither extractor syntax nor a
-/// contract-conforming digest; pipeline tests exercise plumbing only.
-#[cfg(test)]
-fn is_mock(backend: &Backend) -> bool {
-    matches!(backend, Backend::Mock { .. })
-}
-
-#[cfg(not(test))]
-fn is_mock(_backend: &Backend) -> bool {
-    false
 }
 
 /// Split a leading `[TNN]` provenance tag off a heading's or bullet's
@@ -5919,43 +5805,6 @@ Prose about completing subcommands of the new history command.
     }
 
     #[test]
-    fn test_parse_audit_verdict_accepts_only_a_bare_ok() {
-        let lines = [
-            (1, "### [T01] topic"),
-            (2, ""),
-            (3, "The series is ready to merge."),
-        ];
-        let parse = |verdict| parse_audit_verdict(verdict, "T01", &lines);
-        assert!(parse("OK").unwrap().is_empty());
-        assert!(parse("  OK\n").unwrap().is_empty());
-        assert_eq!(
-            parse("- T01 ||| L0003 ||| no delta states readiness").unwrap(),
-            vec![
-                "T01: line 3 `The series is ready to merge.` -- no delta states readiness"
-                    .to_string()
-            ],
-        );
-        assert!(
-            parse("- T01 ||| L0099 ||| no delta states integration").is_err(),
-            "an auditor may not invent the line it rejects",
-        );
-        for verdict in [
-            "- T02 ||| L0003 ||| Wrong topic",
-            "- T01 ||| L0002 ||| Blank line",
-            "- T01 ||| L0000 ||| No such line",
-            "- T01 ||| L0003 |||",
-            "OK, with reservations",
-        ] {
-            assert!(parse(verdict).is_err(), "{verdict}");
-        }
-
-        let many: String = (1..=20)
-            .map(|n| format!("- T01 ||| L0003 ||| unsupported claim {n}\n"))
-            .collect();
-        assert_eq!(parse(&many).unwrap().len(), MAX_ISSUES);
-    }
-
-    #[test]
     fn test_audit_sections_preserve_locations_and_fenced_text() {
         let draft = "# Title\n## The day in brief\nOverview.\n## Notable threads\n\
                      ### [T01] First topic\nDetails.\n```text\n### [T99] Not a topic\n```\n\
@@ -7374,17 +7223,28 @@ Prose about completing subcommands of the new history command.
         fi.finish().unwrap();
     }
 
-    /// A backend that answers every request with "A digest.", and the
-    /// server that records the requests.
-    async fn recording_backend() -> (wiremock::MockServer, Backend) {
+    /// A backend whose editor answers every request for a digest with
+    /// `reply` and whose auditor finds nothing wrong, and the server that
+    /// records the requests.
+    async fn recording_backend(reply: &str) -> (wiremock::MockServer, Backend) {
         use wiremock::matchers::method;
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
         let server = MockServer::start().await;
+        let reply = reply.to_string();
         Mock::given(method("POST"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "choices": [{"message": {"role": "assistant", "content": "A digest."}}]
-            })))
+            .respond_with(move |request: &wiremock::Request| {
+                let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                let user = body["messages"][1]["content"].as_str().unwrap();
+                let content = if user.contains("AUDIT LOCATION:") {
+                    "OK"
+                } else {
+                    reply.as_str()
+                };
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "choices": [{"message": {"role": "assistant", "content": content}}]
+                }))
+            })
             .mount(&server)
             .await;
         let backend = Backend::Api {
@@ -7419,21 +7279,32 @@ Prose about completing subcommands of the new history command.
             git_ref,
             &[
                 ("2025/01/05/digest.human.md", "Digest of the Sunday before."),
-                ("2025/01/06/digest.human.md", "Digest of the Monday."),
+                (
+                    "2025/01/06/digest.human.md",
+                    "### Monday topic\n\nDigest of the Monday.\n",
+                ),
                 ("2025/01/08/digest.ai.md", "AI digest of the Wednesday."),
-                ("2025/01/12/digest.human.md", "Digest of the Sunday."),
+                (
+                    "2025/01/12/digest.human.md",
+                    "### Sunday topic\n\nDigest of the Sunday.\n",
+                ),
                 ("2025/01/13/digest.human.md", "Digest of the Monday after."),
             ],
         );
-        let (server, backend) = recording_backend().await;
+        let (server, backend) =
+            recording_backend("## Key developments\n\n### [D0106.1] A topic\n\nA digest.\n").await;
 
         redo_weekly(repo, git_ref, "2025/01/12", &backend)
             .await
             .unwrap();
 
         let asked = user_messages(&server).await;
-        assert_eq!(asked.len(), 2, "one request for each mode");
-        for message in &asked {
+        let drafts: Vec<_> = asked
+            .iter()
+            .filter(|message| !message.contains("AUDIT LOCATION:"))
+            .collect();
+        assert_eq!(drafts.len(), 2, "one request for each mode");
+        for message in drafts {
             assert!(message.contains("Sub-period digests: 2"));
             assert!(message.contains("Digest of the Monday."));
             assert!(message.contains("Digest of the Sunday."));
@@ -7461,7 +7332,7 @@ Prose about completing subcommands of the new history command.
         let repo = dir.path().to_str().unwrap();
         let git_ref = "refs/heads/main";
         seed_files(repo, git_ref, &[("2025/01/06/digest.human.md", "Digest.")]);
-        let (server, backend) = recording_backend().await;
+        let (server, backend) = recording_backend("A digest.").await;
 
         let error = redo_weekly(repo, git_ref, "2025/01/08", &backend)
             .await
@@ -7484,26 +7355,42 @@ Prose about completing subcommands of the new history command.
             git_ref,
             &[
                 ("2024/12/31/digest.human.md", "Day before the month."),
-                ("2025/01/01/digest.human.md", "First day."),
+                (
+                    "2025/01/01/digest.human.md",
+                    "### First topic\n\nFirst day.\n",
+                ),
                 ("2025/01/15/digest.ai.md", "AI digest of a day."),
-                ("2025/01/15/digest.human.md", "Day in the middle."),
-                ("2025/01/31/digest.human.md", "Last day."),
+                (
+                    "2025/01/15/digest.human.md",
+                    "### Middle topic\n\nDay in the middle.\n",
+                ),
+                (
+                    "2025/01/31/digest.human.md",
+                    "### Last topic\n\nLast day.\n",
+                ),
                 ("2025/02/01/digest.human.md", "Day after the month."),
             ],
         );
-        let (server, backend) = recording_backend().await;
+        let (server, backend) =
+            recording_backend("## Key developments\n\n### [D0101.1] A topic\n\nA digest.\n").await;
 
         redo_monthly(repo, git_ref, "2025/01", &backend)
             .await
             .unwrap();
 
         let asked = user_messages(&server).await;
-        assert_eq!(asked.len(), 2, "one request for each mode");
-        for message in &asked {
+        let drafts: Vec<_> = asked
+            .iter()
+            .filter(|message| !message.contains("AUDIT LOCATION:"))
+            .collect();
+        assert_eq!(drafts.len(), 2, "one request for each mode");
+        for message in drafts {
             assert!(message.contains("Sub-period digests: 3"));
-            assert!(message.contains("Date: 2025/01/01\n\nFirst day."));
+            assert!(
+                message.contains("Date: 2025/01/01\n\n### [D0101.1] First topic\n\nFirst day.")
+            );
             assert!(message.contains("Day in the middle."));
-            assert!(message.contains("Date: 2025/01/31\n\nLast day."));
+            assert!(message.contains("Date: 2025/01/31\n\n### [D0131.1] Last topic\n\nLast day."));
             assert!(!message.contains("before the month"));
             assert!(!message.contains("after the month"));
             assert!(!message.contains("AI digest"));
@@ -7528,7 +7415,7 @@ Prose about completing subcommands of the new history command.
         let repo = dir.path().to_str().unwrap();
         let git_ref = "refs/heads/main";
         seed_files(repo, git_ref, &[("2025/01/05/digest.human.md", "Day.")]);
-        let (server, backend) = recording_backend().await;
+        let (server, backend) = recording_backend("A digest.").await;
 
         for month in ["2025/13", "2025/01/05", "2025/1"] {
             let error = redo_monthly(repo, git_ref, month, &backend)

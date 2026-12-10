@@ -29,6 +29,10 @@ participants over 56 days; 8 messages that day.*`, directly under the
 heading of its item or at the end of its in-brief bullet. Older daily
 digests also gather such threads under a `## Long threads` heading.
 
+Every item of a daily digest -- each `###` heading and each bullet under
+`## In brief` -- begins with an ID in square brackets, such as `[D1117.3]`:
+the month and day of the daily digest and the item's position in it.
+
 ## Structure
 
 Write the digest as free-flowing prose in three sections, in this order,
@@ -70,6 +74,19 @@ directly under the item's heading or at the end of its In brief paragraph,
 for example `*Long thread: 77 replies so far from 6 participants over 56
 days.*`. Copy the line exactly; never write one yourself and never change
 a figure in one.
+
+## Provenance
+
+Begin every `###` heading of Key developments and every item of In brief
+with the IDs of the daily items it condenses, in square brackets and
+separated by spaces: `### [D1117.3 D1119.1] Title`, and
+`[D1118.4] **Topic** -- one or two sentences.` Cite every daily item
+whose facts the item states and no other; use only IDs that appear in the
+daily digests and never make one up. Do not tag `## The period in brief`
+or its paragraph. An item states only what the daily items it cites say:
+a fact from another daily item belongs in an item that cites that one.
+Code checks the tags, asks for a new draft if one is missing or wrong,
+and removes them before the digest is published.
 
 ## Editorial judgment
 
