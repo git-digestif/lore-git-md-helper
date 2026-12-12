@@ -84,7 +84,9 @@ access token from the Azure CLI (`azure_cli_token`), which it starts
 through PowerShell: `pwsh`, else `powershell`, as `pwsh.exe` and
 `powershell.exe` on Windows and in WSL, where the Azure CLI of Windows
 encrypts the credentials it stores.  A token the server refuses with a
-401 is renewed once and the request repeated.
+401 is renewed once and the request repeated.  An answer that the
+completion-token cap cuts off (finish reason `length`) is requested once
+more with twice the cap; one that is cut off again fails the request.
 
 A `msgid-notes` tool maps Message-IDs to blob OIDs via Git notes
 (stage 3 groundwork).
