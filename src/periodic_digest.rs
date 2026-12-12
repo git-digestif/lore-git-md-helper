@@ -616,7 +616,8 @@ fn repair_of(raw: &str) -> Result<RepairedItem> {
 }
 
 /// The repair in the reviser's `raw` answer, if it is one that can replace
-/// `item`.  Its IDs are in the order of the daily items.
+/// `item`.  Its IDs are in the order of the daily items, and the body of an
+/// In brief item does not repeat the bold topic that code writes.
 fn parse_repair(raw: &str, item: &DraftItem<'_>, daily: &[DailyItem]) -> Result<RepairedItem> {
     let mut repaired = repair_of(raw)?;
     anyhow::ensure!(
@@ -627,6 +628,15 @@ fn parse_repair(raw: &str, item: &DraftItem<'_>, daily: &[DailyItem]) -> Result<
         item.marker == "### " || !repaired.body.contains('\n'),
         "the body of an In brief item is a single line"
     );
+    if item.marker != "### "
+        && let Some((topic, rest)) = repaired
+            .body
+            .strip_prefix("**")
+            .and_then(|body| body.split_once("** -- "))
+        && !topic.contains('*')
+    {
+        repaired.body = rest.to_string();
+    }
     anyhow::ensure!(
         !repaired.ids.is_empty(),
         "a repair cites at least one daily item"
@@ -1530,7 +1540,9 @@ mod tests {
                         "Alice posted v1 of the alpha series; Bob reviewed it.",
                     )
                 } else {
-                    a_repair(&["D0107.2"], "Typo", "Carol fixed a typo.")
+                    // The reviser repeats the topic in the body, as it
+                    // sometimes does.
+                    a_repair(&["D0107.2"], "Typo", "**Typo** -- Carol fixed a typo.")
                 }
             },
         )
