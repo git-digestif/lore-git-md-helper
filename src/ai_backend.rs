@@ -23,7 +23,7 @@ const DEFAULT_AZURE_MODEL: &str = "mistral-large-4-latest";
 /// The request settings `DEFAULT_AZURE_MODEL` was validated with.
 const DEFAULT_AZURE_REASONING_EFFORT: &str = "low";
 const DEFAULT_AZURE_AUDIT_REASONING_EFFORT: &str = "high";
-const DEFAULT_AZURE_MAX_COMPLETION_TOKENS: &str = "16384";
+const DEFAULT_AZURE_MAX_COMPLETION_TOKENS: &str = "32768";
 const MAX_RETRY_WAIT_SECS: u64 = 300;
 
 /// Exponential backoff: 10s, 20s, 40s, 80s, capped at 120s.
@@ -502,7 +502,7 @@ pub struct BackendArgs {
     /// (the values a deployment accepts vary by model) and
     /// `max_completion_tokens`.  AZURE_OPENAI_AUDIT_REASONING_EFFORT
     /// replaces the reasoning effort of factual-audit requests.  For the
-    /// default model they default to low, 16384 and high; an empty value
+    /// default model they default to low, 32768 and high; an empty value
     /// sends nothing.  For any other model they are sent only if set.
     /// An answer that `max_completion_tokens` cuts off is requested once
     /// more with twice as many tokens.
@@ -1407,7 +1407,7 @@ mod tests {
             let options = azure_request_options(model, azure_env(&[])).unwrap();
             assert_eq!(options.reasoning_effort.as_deref(), Some("low"));
             assert_eq!(options.audit_reasoning_effort.as_deref(), Some("high"));
-            assert_eq!(options.max_completion_tokens, NonZeroU32::new(16384));
+            assert_eq!(options.max_completion_tokens, NonZeroU32::new(32768));
         }
 
         let options = azure_request_options(Some("gpt-4.1"), azure_env(&[])).unwrap();
