@@ -23,7 +23,7 @@ const DEFAULT_AZURE_MODEL: &str = "mistral-large-4-latest";
 /// The request settings `DEFAULT_AZURE_MODEL` was validated with.
 const DEFAULT_AZURE_REASONING_EFFORT: &str = "low";
 const DEFAULT_AZURE_AUDIT_REASONING_EFFORT: &str = "high";
-const DEFAULT_AZURE_MAX_COMPLETION_TOKENS: &str = "16384";
+const DEFAULT_AZURE_MAX_COMPLETION_TOKENS: &str = "32768";
 const MAX_RETRY_WAIT_SECS: u64 = 300;
 
 /// Exponential backoff: 10s, 20s, 40s, 80s, capped at 120s.
@@ -502,8 +502,10 @@ pub struct BackendArgs {
     /// (the values a deployment accepts vary by model) and
     /// `max_completion_tokens`.  AZURE_OPENAI_AUDIT_REASONING_EFFORT
     /// replaces the reasoning effort of factual-audit requests.  For the
-    /// default model they default to low, 16384 and high; an empty value
+    /// default model they default to low, 32768 and high; an empty value
     /// sends nothing.  For any other model they are sent only if set.
+    /// An answer that `max_completion_tokens` cuts off is requested once
+    /// more with twice as many tokens.
     #[arg(long, num_args = 0..=1, default_missing_value = "", group = "backend-choice")]
     pub azure_openai: Option<String>,
 
@@ -718,7 +720,7 @@ async fn chat_api_with(
     } else {
         format!("{base}/chat/completions")
     };
-    let req = ChatRequest {
+    let mut req = ChatRequest {
         model: ep.model.to_string(),
         messages: vec![
             ChatMessage {
@@ -740,6 +742,7 @@ async fn chat_api_with(
     let max_retries: u32 = 5;
     let mut attempt = 0;
     let mut token_renewed = false;
+    let mut cap_doubled = false;
     loop {
         let mut builder = client.post(&url).json(&req);
         match &ep.auth {
@@ -920,8 +923,11 @@ async fn chat_api_with(
                 .and_then(|c| c.finish_reason.as_deref());
             eprintln!("{}", usage_line(usage, finish));
         }
-        let content = match parsed.choices.into_iter().next() {
-            Some(c) => c.message.content,
+        let (content, cut_off) = match parsed.choices.into_iter().next() {
+            Some(c) => (
+                c.message.content,
+                c.finish_reason.as_deref() == Some("length"),
+            ),
             None => {
                 return Err(anyhow::Error::new(NoChoicesError {
                     body_snippet: body[..body.len().min(500)].to_string(),
@@ -954,6 +960,21 @@ async fn chat_api_with(
                 &body[..body.len().min(200)]
             );
             tokio::time::sleep(std::time::Duration::from_secs(backoff)).await;
+            continue;
+        }
+
+        // The cap cut the answer short, so this is not the answer. Twice
+        // the room is worth one more try; an answer that is cut off again
+        // may never end, and more tries would only let it run longer.
+        if cut_off && let Some(cap) = req.max_completion_tokens {
+            anyhow::ensure!(
+                !cap_doubled,
+                "API answer was still cut off at {cap} tokens, twice the cap of the first request"
+            );
+            cap_doubled = true;
+            let wider = cap.saturating_add(cap.get());
+            eprintln!("[retry] answer cut off at {cap} tokens, asking for {wider}");
+            req.max_completion_tokens = Some(wider);
             continue;
         }
 
@@ -1024,6 +1045,30 @@ mod tests {
             "choices": [{"message": {"role": "assistant", "content": content}}]
         })
         .to_string()
+    }
+
+    fn cut_off_chat_response(content: &str) -> String {
+        serde_json::json!({
+            "choices": [{
+                "message": {"role": "assistant", "content": content},
+                "finish_reason": "length"
+            }]
+        })
+        .to_string()
+    }
+
+    /// The `max_completion_tokens` of every request the server received.
+    async fn requested_caps(server: &wiremock::MockServer) -> Vec<u64> {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|req| {
+                let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                body["max_completion_tokens"].as_u64().unwrap()
+            })
+            .collect()
     }
 
     #[test]
@@ -1362,7 +1407,7 @@ mod tests {
             let options = azure_request_options(model, azure_env(&[])).unwrap();
             assert_eq!(options.reasoning_effort.as_deref(), Some("low"));
             assert_eq!(options.audit_reasoning_effort.as_deref(), Some("high"));
-            assert_eq!(options.max_completion_tokens, NonZeroU32::new(16384));
+            assert_eq!(options.max_completion_tokens, NonZeroU32::new(32768));
         }
 
         let options = azure_request_options(Some("gpt-4.1"), azure_env(&[])).unwrap();
@@ -1525,6 +1570,73 @@ mod tests {
         };
         let result = chat_api(&ep, "sys", "usr", None).await.unwrap();
         assert_eq!(result, "real content");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn chat_api_repeats_a_cut_off_answer_with_twice_the_cap() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(cut_off_chat_response("The digest ends mid-")),
+            )
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string(ok_chat_response("The digest ends.")),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let options = RequestOptions {
+            max_completion_tokens: NonZeroU32::new(100),
+            ..Default::default()
+        };
+        let backend = Backend::azure_openai(server.uri(), None, "key".into(), options);
+        assert_eq!(
+            backend.chat("sys", "usr").await.unwrap(),
+            "The digest ends."
+        );
+        assert_eq!(requested_caps(&server).await, [100, 200]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn chat_api_does_not_return_an_answer_that_stays_cut_off() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(cut_off_chat_response("The digest ends mid-")),
+            )
+            .expect(2) // the first request and its repeat
+            .mount(&server)
+            .await;
+
+        let options = RequestOptions {
+            max_completion_tokens: NonZeroU32::new(100),
+            ..Default::default()
+        };
+        let backend = Backend::azure_openai(server.uri(), None, "key".into(), options);
+        let err = backend.chat("sys", "usr").await.unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("cut off at 200 tokens, twice the cap of the first request"),
+            "unexpected error: {msg}"
+        );
+        assert_eq!(requested_caps(&server).await, [100, 200]);
     }
 
     #[tokio::test(start_paused = true)]
