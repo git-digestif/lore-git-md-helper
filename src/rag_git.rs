@@ -11,8 +11,23 @@ pub struct DiffEntry {
     pub deleted: bool,
 }
 
-/// Diff two commits and return only changed `.md` files (excluding
-/// `.thread.md`).  Uses `git diff-tree -r` which is much faster than
+/// Whether `path` is an email of the corpus: `YYYY/MM/DD/HH-MM-SS.md`,
+/// or `HH-MM-SS-N.md` when several emails share a timestamp.  The
+/// summaries, threads and digests next to the emails carry further
+/// suffixes such as `.ai.md` and have no Message-ID to cite.
+fn is_email_path(path: &str) -> bool {
+    let is_number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let Some(stem) = path.strip_suffix(".md") else {
+        return false;
+    };
+    let parts: Vec<&str> = stem.split('/').collect();
+    parts.len() == 4
+        && parts[..3].iter().all(|s| is_number(s))
+        && parts[3].split('-').all(is_number)
+}
+
+/// Diff two commits and return only changed emails (see
+/// [`is_email_path`]).  Uses `git diff-tree -r` which is much faster than
 /// a full `ls-tree` scan for incremental updates.
 pub fn diff_tree(
     repo: &str,
@@ -40,7 +55,7 @@ pub fn diff_tree(
         let Some((meta, path)) = line.split_once('\t') else {
             continue;
         };
-        if !path.ends_with(".md") || path.ends_with(".thread.md") {
+        if !is_email_path(path) {
             continue;
         }
         let parts: Vec<&str> = meta.split_whitespace().collect();
@@ -62,8 +77,7 @@ pub fn diff_tree(
     Ok(entries)
 }
 
-/// List all `.md` blobs (excluding `.thread.md`) in the tree of
-/// `git_ref`.  Returns a map of `path -> blob SHA`.
+/// List all emails (see [`is_email_path`]) in the tree of `git_ref`.  Returns a map of `path -> blob SHA`.
 ///
 /// Calls `on_entry(count, path)` for each entry so callers can display
 /// scanning progress on large trees.  The entries stream directly from
@@ -95,7 +109,7 @@ pub fn ls_tree(
         let Some((meta, path)) = line.split_once('\t') else {
             continue;
         };
-        if !path.ends_with(".md") || path.ends_with(".thread.md") {
+        if !is_email_path(path) {
             continue;
         }
         let sha = meta.split_whitespace().nth(2).unwrap_or("").to_owned();
@@ -114,7 +128,7 @@ mod tests {
     use crate::git_util::tests::init_bare_repo;
 
     #[test]
-    fn ls_tree_filters_thread_files() {
+    fn ls_tree_lists_only_emails() {
         let dir = init_bare_repo();
         let repo = dir.path().to_str().unwrap();
 
@@ -123,8 +137,12 @@ mod tests {
             "seed",
             &[
                 ("2025/01/01/00-00-00.md", "email content"),
+                ("2025/01/01/00-00-00-1.md", "same timestamp"),
                 ("2025/01/01/00-00-00.thread.md", "thread content"),
-                ("2025/01/02/10-00-00.md", "another email"),
+                ("2025/01/01/00-00-00.ai.md", "summary"),
+                ("2025/01/01/00-00-00.thread.human.md", "thread summary"),
+                ("2025/01/01/digest.human.md", "daily digest"),
+                ("2025/01/digest.monthly.ai.md", "monthly digest"),
                 ("README.md", "not an email"),
             ],
         )
@@ -133,14 +151,12 @@ mod tests {
 
         let tree = ls_tree(repo, "refs/heads/main", |_, _| {}).unwrap();
 
-        assert!(tree.contains_key("2025/01/01/00-00-00.md"));
-        assert!(tree.contains_key("2025/01/02/10-00-00.md"));
-        assert!(tree.contains_key("README.md"));
-        assert!(
-            !tree.contains_key("2025/01/01/00-00-00.thread.md"),
-            ".thread.md should be excluded"
+        let mut paths: Vec<&str> = tree.keys().map(String::as_str).collect();
+        paths.sort();
+        assert_eq!(
+            paths,
+            ["2025/01/01/00-00-00-1.md", "2025/01/01/00-00-00.md"]
         );
-        assert_eq!(tree.len(), 3);
     }
 
     #[test]
@@ -149,11 +165,12 @@ mod tests {
         let repo = dir.path().to_str().unwrap();
 
         let mut fi = FastImport::new(repo, "refs/heads/main").unwrap();
-        fi.commit("seed", &[("test.md", "hello")]).unwrap();
+        fi.commit("seed", &[("2025/01/01/00-00-00.md", "hello")])
+            .unwrap();
         fi.finish().unwrap();
 
         let tree = ls_tree(repo, "refs/heads/main", |_, _| {}).unwrap();
-        let sha = &tree["test.md"];
+        let sha = &tree["2025/01/01/00-00-00.md"];
         assert_eq!(sha.len(), 40, "should be a full hex SHA");
         assert!(sha.chars().all(|c| c.is_ascii_hexdigit()));
     }

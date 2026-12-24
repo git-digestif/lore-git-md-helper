@@ -133,13 +133,10 @@ pub fn ingest_repo(
     // Delete removed paths
     if !to_delete.is_empty() {
         let t = Instant::now();
-        let placeholders: String = to_delete.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-        let sql = format!("DELETE FROM emails WHERE path IN ({placeholders})");
-        let params: Vec<&dyn rusqlite::types::ToSql> = to_delete
-            .iter()
-            .map(|s| s as &dyn rusqlite::types::ToSql)
-            .collect();
-        conn.execute(&sql, params.as_slice())?;
+        let mut stmt = conn.prepare("DELETE FROM emails WHERE path = ?1")?;
+        for path in &to_delete {
+            stmt.execute([path])?;
+        }
         eprintln!(
             "deleted {} in {:.1}s",
             to_delete.len(),
@@ -240,6 +237,33 @@ mod tests {
         // Second run should be a no-op (same commit)
         let count2 = ingest_repo(&conn, &repo, "refs/heads/main", |_, _| {}, |_, _| {}).unwrap();
         assert_eq!(count2, 0);
+
+        drop(dir);
+    }
+
+    #[test]
+    fn ingest_repo_deletes_more_paths_than_sqlite_binds_at_once() {
+        let (dir, repo, conn) = setup();
+
+        let mut fi = FastImport::new(&repo, "refs/heads/main").unwrap();
+        fi.commit("seed", &[("2025/01/01/00-00-00.md", "Body.\n")])
+            .unwrap();
+        fi.finish().unwrap();
+
+        // SQLite's default limit of bound parameters is 32766.
+        let stale = 40_000;
+        conn.execute_batch("BEGIN").unwrap();
+        for i in 0..stale {
+            ingest_str(&conn, &format!("stale/{i}.md"), "", "Body.\n").unwrap();
+        }
+        conn.execute_batch("COMMIT").unwrap();
+
+        ingest_repo(&conn, &repo, "refs/heads/main", |_, _| {}, |_, _| {}).unwrap();
+
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM emails", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 1);
 
         drop(dir);
     }
